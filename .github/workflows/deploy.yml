@@ -1,0 +1,40 @@
+name: CI/CD to Raspberry Pi
+
+on:
+  push:
+    branches: ["main"]
+
+jobs:
+  lint-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Lint and Format Check (Ruff)
+        run: |
+          uvx ruff check --target-version py312 --line-length 120 --select UP,I,E,W,F,B,C4,RUF,FURB --ignore E501,RUF001,RUF002,RUF003 .
+          uvx ruff format --check --line-length 120 .
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          log-mode: normal
+
+      - name: Pull and restart container on Raspberry Pi
+        run: |
+          ssh -o StrictHostKeyChecking=no vl_kem_pi@100.84.143.54 << 'EOF'
+            cd ~/bots/birdcam-web
+            git pull origin main
+            cd ~/bots
+            docker compose up -d --build birdcam-web
+            docker image prune -f
+          EOF

@@ -1,0 +1,32 @@
+[project]
+name = "birdcam-web"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "vlkem", email = "vladcube555@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.1",
+    "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "pydantic-settings>=2.16.4",
+    "python-multipart>=0.0.34",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+birdcam-web = "birdcam_web:main"
+
+[build-system]
+requires = ["uv_build>=0.12.6,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["UP", "I", "E", "W", "F", "B", "C4", "RUF", "FURB"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
