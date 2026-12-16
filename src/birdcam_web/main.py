@@ -35,6 +35,7 @@ from birdcam_web.auth import (
 from birdcam_web.camera import camera_service
 from birdcam_web.config import settings
 from birdcam_web.db import EventDB
+from birdcam_web.detector import BirdDetectorWorker
 from birdcam_web.i18n import get_lang, get_translations
 from birdcam_web.push import PushService
 from birdcam_web.species import SPECIES_CATALOG
@@ -49,11 +50,13 @@ from birdcam_web.storage import (
     promote_event_to_gallery,
     resolve_media_path,
 )
+from birdcam_web.vision import BirdBox, draw_detection_overlay
 
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 event_db = EventDB(settings.data_dir / "birdcam.db")
 push_service = PushService(settings.data_dir)
+detector_worker = BirdDetectorWorker(db=event_db, push=push_service)
 
 
 class MediaRef(BaseModel):
@@ -98,7 +101,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         settings.album_dir,
     )
     push_service.ensure_keys()
+    detector_worker.start()
     yield
+    await detector_worker.stop()
     await camera_service.shutdown()
 
 
@@ -184,6 +189,7 @@ async def api_status() -> dict[str, Any]:
     return {
         "camera": await camera_service.get_status(),
         "storage": get_storage_stats(),
+        "ai": detector_worker.get_status(),
         "latest_event": recent[0] if recent else None,
         "recent_events": recent,
     }
@@ -249,9 +255,19 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
             detail=str(exc),
         ) from exc
 
-    snap_name, snap_size = camera_service.save_event_snapshot(raw_jpeg)
     species_key = random.choice(list(SPECIES_CATALOG.keys()))
     confidence = round(random.uniform(0.89, 0.99), 2)
+    demo_box = BirdBox(x1=150, y1=80, x2=490, y2=290, confidence=confidence)
+
+    annotated_jpeg = await asyncio.to_thread(
+        draw_detection_overlay,
+        raw_jpeg,
+        [demo_box],
+        species_key,
+        confidence,
+        settings.default_lang,
+    )
+    snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg)
 
     event = event_db.add_event(
         source="auto",
@@ -267,6 +283,7 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         event_db.unlink_media_file(pruned_file, manual_delete=False)
 
     background_tasks.add_task(push_service.notify_bird_event, event, event_db)
+    background_tasks.add_task(detector_worker._record_and_attach_clip, int(event["id"]), 6)
     return event
 
 

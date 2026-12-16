@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+PACKAGE_DIR = Path(__file__).resolve().parent
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -20,6 +22,23 @@ class Settings(BaseSettings):
     max_storage_gb: float = 10.0
     events_quota_ratio: float = 0.70
     default_lang: Literal["en", "ru"] = "en"
+
+    # AI Detection & Anti-Spam Visit Session settings
+    ai_enabled: bool = True
+    ai_poll_interval_sec: float = 1.0
+    ai_confidence_threshold: float = 0.50
+    ai_confirm_frames: int = 2
+    ai_session_timeout_sec: float = 45.0
+    ai_notify_cooldown_sec: float = 180.0
+    ai_auto_clip_sec: int = 15
+    gemini_api_key: str = ""
+
+    @property
+    def yolo_model_path(self) -> Path:
+        custom = self.data_dir / "models" / "yolo11n.onnx"
+        if custom.is_file():
+            return custom
+        return PACKAGE_DIR / "models" / "yolo11n.onnx"
 
     @property
     def gallery_snapshots_dir(self) -> Path:
