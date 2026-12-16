@@ -11,3 +11,6 @@ wheels/
 
 .env
 data/
+
+tit.jpg
+tit_detected.jpg

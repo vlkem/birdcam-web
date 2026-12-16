@@ -90,10 +90,10 @@ class CameraService:
             url=f"/api/media/snapshots/{filename}",
         )
 
-    def save_event_snapshot(self, jpeg_bytes: bytes) -> tuple[str, int]:
+    def save_event_snapshot(self, jpeg_bytes: bytes, prefix: str = "ev") -> tuple[str, int]:
         now = datetime.now(tz=UTC)
         timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:19]
-        filename = f"ev_{timestamp}.jpg"
+        filename = f"{prefix}_{timestamp}.jpg"
         settings.events_snapshots_dir.mkdir(parents=True, exist_ok=True)
         output_path = settings.events_snapshots_dir / filename
         output_path.write_bytes(jpeg_bytes)

@@ -91,6 +91,7 @@ const els = {
     modalClose: document.getElementById("modalClose"),
     toast: document.getElementById("toast"),
     modalPromote: document.getElementById("modalPromote"),
+    modalVariants: document.getElementById("modalVariants")
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -323,26 +324,12 @@ function updateMuteButton() {
 
 function startPlaybackWithSmartAudio() {
     if (!state.userToggledMute) {
-        els.video.muted = false;
+        els.video.muted = true;
     }
     updateMuteButton();
-
-    els.video.play().catch(() => {
-        els.video.muted = true;
-        updateMuteButton();
-        els.video.play().catch(() => { });
-
-        const unlockAudio = () => {
-            if (state.userToggledMute) return;
-            els.video.muted = false;
-            updateMuteButton();
-            els.video.play().catch(() => { });
-        };
-
-        document.addEventListener("click", unlockAudio, { once: true });
-        document.addEventListener("touchstart", unlockAudio, { once: true });
-    });
+    els.video.play().catch(() => { });
 }
+
 
 function connectStream() {
     disconnectStream();
@@ -449,7 +436,7 @@ function renderRecentVisitors(recent) {
             const mediaUrl = ev.video_url || ev.snapshot_url;
             const mediaFile = ev.video_file || ev.snapshot_file;
             if (!mediaUrl || !mediaFile) return;
-            openModal({
+            openEventModal({
                 title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
                 filename: mediaFile,
                 url: mediaUrl,
@@ -590,7 +577,7 @@ function renderEvents() {
         card.append(info, thumb);
         attachSelectableBehavior(card, itemRef, () => {
             if (!mediaUrl || !mediaFile) return;
-            openModal({
+            openEventModal({
                 title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
                 filename: mediaFile,
                 url: mediaUrl,
@@ -761,9 +748,8 @@ async function refreshMedia(force = false) {
     }
 }
 
-function openModal(item) {
+function renderModalContent(item) {
     state.selectedItem = item;
-    els.modalTitle.textContent = item.title || item.filename;
     els.modalDownload.href = `${item.url}?download=true`;
     els.modalBody.innerHTML = "";
 
@@ -784,16 +770,75 @@ function openModal(item) {
         video.playsInline = true;
         els.modalBody.appendChild(video);
     }
+}
+
+function openModal(item, variants = null) {
+    els.modalTitle.textContent = item.title || item.filename;
+    els.modalVariants.innerHTML = "";
+
+    if (variants && variants.length > 1) {
+        els.modalVariants.classList.remove("hidden");
+        variants.forEach((v, idx) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = `variant-tab${idx === 0 ? " active" : ""}`;
+            btn.textContent = v.label;
+            btn.addEventListener("click", () => {
+                els.modalVariants.querySelectorAll(".variant-tab").forEach((b) => {
+                    b.classList.remove("active");
+                });
+                btn.classList.add("active");
+                renderModalContent(v.item);
+            });
+            els.modalVariants.appendChild(btn);
+        });
+        renderModalContent(variants[0].item);
+    } else {
+        els.modalVariants.classList.add("hidden");
+        renderModalContent(item);
+    }
 
     els.modal.classList.remove("hidden");
 }
 
+function openEventModal(ev) {
+    const title = `${speciesName(ev)} · ${formatDate(ev.created_at)}`;
+    const variants = [];
+    if (ev.video_url && ev.video_file) {
+        variants.push({
+            label: t("variant_video"),
+            item: { title, filename: ev.video_file, url: ev.video_url, media_type: "event_recordings" },
+        });
+    }
+    if (ev.clean_snapshot_url && ev.clean_snapshot_file) {
+        variants.push({
+            label: t("variant_photo"),
+            item: {
+                title,
+                filename: ev.clean_snapshot_file,
+                url: ev.clean_snapshot_url,
+                media_type: "event_snapshots",
+            },
+        });
+    }
+    if (ev.snapshot_url && ev.snapshot_file) {
+        variants.push({
+            label: t("variant_ai"),
+            item: { title, filename: ev.snapshot_file, url: ev.snapshot_url, media_type: "event_snapshots" },
+        });
+    }
+    if (variants.length === 0) return;
+    openModal(variants[0].item, variants);
+}
 
 function closeModal() {
     els.modal.classList.add("hidden");
     els.modalBody.innerHTML = "";
+    els.modalVariants.innerHTML = "";
+    els.modalVariants.classList.add("hidden");
     state.selectedItem = null;
 }
+
 
 /* BATCH ACTIONS */
 function toggleSelectionModeBtn() {

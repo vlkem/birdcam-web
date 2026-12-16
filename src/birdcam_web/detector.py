@@ -31,6 +31,7 @@ class ActiveVisitSession:
     snapshot_file: str
     started_mono: float
     last_seen_mono: float
+    clean_snapshot_file: str
 
 
 class BirdDetectorWorker:
@@ -148,22 +149,24 @@ class BirdDetectorWorker:
             settings.default_lang,
         )
 
-        snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg)
+        snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
+        clean_name, clean_size = camera_service.save_event_snapshot(clean_jpeg, prefix="ev_clean")
         event = self.db.add_event(
             source="auto",
             species_key=species_key,
             confidence=confidence,
             snapshot_file=snap_name,
-            size_bytes=snap_size,
+            clean_snapshot_file=clean_name,
+            size_bytes=snap_size + clean_size,
             album_dir=settings.album_dir,
             clean_frame_bytes=clean_jpeg,
         )
-
         self._session = ActiveVisitSession(
             event_id=int(event["id"]),
             species_key=species_key,
             best_confidence=primary_box.confidence,
             snapshot_file=snap_name,
+            clean_snapshot_file=clean_name,
             started_mono=now_mono,
             last_seen_mono=now_mono,
         )
@@ -197,24 +200,28 @@ class BirdDetectorWorker:
             new_box_conf,
             settings.default_lang,
         )
-        old_file = self._session.snapshot_file
-        new_name, new_size = camera_service.save_event_snapshot(annotated_jpeg)
+        old_ai = self._session.snapshot_file
+        old_clean = self._session.clean_snapshot_file
+        new_ai, ai_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
+        new_clean, clean_size = camera_service.save_event_snapshot(clean_jpeg, prefix="ev_clean")
 
         self.db.update_event_media(
             self._session.event_id,
             confidence=round(new_box_conf, 2),
-            snapshot_file=new_name,
-            added_bytes=new_size,
+            snapshot_file=new_ai,
+            clean_snapshot_file=new_clean,
+            added_bytes=ai_size + clean_size,
         )
         with contextlib.suppress(ValueError):
-            delete_media("event_snapshots", old_file)
+            delete_media("event_snapshots", old_ai)
+            delete_media("event_snapshots", old_clean)
 
-        # Keep clean unboxed best shot for Bird Album
         cover_path = settings.album_dir / f"{self._session.species_key}.jpg"
         cover_path.write_bytes(clean_jpeg)
 
         self._session.best_confidence = new_box_conf
-        self._session.snapshot_file = new_name
+        self._session.snapshot_file = new_ai
+        self._session.clean_snapshot_file = new_clean
 
     async def _record_and_attach_clip(self, event_id: int, duration_sec: int) -> None:
         clip = await camera_service.record_event_clip(duration_sec=duration_sec)

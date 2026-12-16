@@ -87,6 +87,9 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "push_unsupported": "Install Birdcam to your Home Screen first to enable notifications",
         "save_to_gallery_btn": "⭐ Save to Gallery",
         "toast_saved_to_gallery": "Saved to protected Family Gallery!",
+        "variant_video": "▶ Video",
+        "variant_photo": "📷 Photo",
+        "variant_ai": "🎯 AI Box",
         "date_locale": "en-US",
     },
     "ru": {
@@ -168,6 +171,9 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "push_unsupported": "Установите Birdcam на экран «Домой», чтобы включить уведомления",
         "save_to_gallery_btn": "⭐ В галерею",
         "toast_saved_to_gallery": "Сохранено в семейную галерею!",
+        "variant_video": "▶ Видео",
+        "variant_photo": "📷 Фото",
+        "variant_ai": "🎯 ИИ-рамка",
         "date_locale": "ru-RU",
     },
 }

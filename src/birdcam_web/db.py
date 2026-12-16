@@ -81,15 +81,18 @@ class EventDB:
                     """
                 )
 
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+            if "clean_snapshot_file" not in cols:
+                conn.execute("ALTER TABLE events ADD COLUMN clean_snapshot_file TEXT")
+
     def known_media_filenames(self) -> set[str]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT snapshot_file, video_file FROM events").fetchall()
+            rows = conn.execute("SELECT snapshot_file, clean_snapshot_file, video_file FROM events").fetchall()
         names: set[str] = set()
         for r in rows:
-            if r["snapshot_file"]:
-                names.add(str(r["snapshot_file"]))
-            if r["video_file"]:
-                names.add(str(r["video_file"]))
+            for key in ("snapshot_file", "clean_snapshot_file", "video_file"):
+                if r[key]:
+                    names.add(str(r[key]))
         return names
 
     def add_event(
@@ -99,6 +102,7 @@ class EventDB:
         species_key: str | None = None,
         confidence: float | None = None,
         snapshot_file: str | None = None,
+        clean_snapshot_file: str | None = None,
         video_file: str | None = None,
         size_bytes: int = 0,
         album_dir: Path | None = None,
@@ -123,9 +127,9 @@ class EventDB:
                 INSERT INTO events (
                     created_at, event_date, source, species_key,
                     species_ru, species_en, confidence,
-                    snapshot_file, video_file, size_bytes
+                    snapshot_file, clean_snapshot_file, video_file, size_bytes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     iso_ts,
@@ -136,10 +140,12 @@ class EventDB:
                     species_en,
                     confidence,
                     snapshot_file,
+                    clean_snapshot_file,
                     video_file,
                     size_bytes,
                 ),
             )
+
             event_id = cursor.lastrowid
 
             if species_key:
@@ -207,6 +213,7 @@ class EventDB:
         *,
         confidence: float | None = None,
         snapshot_file: str | None = None,
+        clean_snapshot_file: str | None = None,
         video_file: str | None = None,
         added_bytes: int = 0,
     ) -> None:
@@ -215,10 +222,13 @@ class EventDB:
                 conn.execute(
                     """
                     UPDATE events
-                    SET confidence = ?, snapshot_file = ?, size_bytes = size_bytes + ?
+                    SET confidence = ?,
+                        snapshot_file = ?,
+                        clean_snapshot_file = COALESCE(?, clean_snapshot_file),
+                        size_bytes = size_bytes + ?
                     WHERE id = ?
                     """,
-                    (confidence, snapshot_file, added_bytes, event_id),
+                    (confidence, snapshot_file, clean_snapshot_file, added_bytes, event_id),
                 )
             if video_file is not None:
                 conn.execute(
@@ -320,15 +330,19 @@ class EventDB:
         with self._connect() as conn:
             affected = conn.execute(
                 """
-                SELECT id, species_key, snapshot_file, video_file
+                SELECT id, species_key
                 FROM events
-                WHERE snapshot_file = ? OR video_file = ?
+                WHERE snapshot_file = ? OR clean_snapshot_file = ? OR video_file = ?
                 """,
-                (filename, filename),
+                (filename, filename, filename),
             ).fetchall()
 
             conn.execute(
                 "UPDATE events SET snapshot_file = NULL WHERE snapshot_file = ?",
+                (filename,),
+            )
+            conn.execute(
+                "UPDATE events SET clean_snapshot_file = NULL WHERE clean_snapshot_file = ?",
                 (filename,),
             )
             conn.execute(
@@ -338,10 +352,15 @@ class EventDB:
 
             for row in affected:
                 rem = conn.execute(
-                    "SELECT snapshot_file, video_file FROM events WHERE id = ?",
+                    "SELECT snapshot_file, clean_snapshot_file, video_file FROM events WHERE id = ?",
                     (row["id"],),
                 ).fetchone()
-                if rem and rem["snapshot_file"] is None and rem["video_file"] is None:
+                if (
+                    rem
+                    and rem["snapshot_file"] is None
+                    and rem["clean_snapshot_file"] is None
+                    and rem["video_file"] is None
+                ):
                     conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
                     if manual_delete and row["species_key"]:
                         sp_key = str(row["species_key"])
@@ -374,32 +393,38 @@ class EventDB:
         album_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, species_key, snapshot_file, video_file FROM events ORDER BY confidence DESC"
+                "SELECT id, species_key, snapshot_file, clean_snapshot_file, video_file "
+                "FROM events ORDER BY confidence DESC"
             ).fetchall()
             for row in rows:
                 snap = row["snapshot_file"]
+                clean_snap = row["clean_snapshot_file"]
                 vid = row["video_file"]
                 snap_path = events_snapshots_dir / snap if snap else None
+                clean_path = events_snapshots_dir / clean_snap if clean_snap else None
                 new_snap = snap if (snap_path and snap_path.is_file()) else None
+                new_clean = clean_snap if (clean_path and clean_path.is_file()) else None
                 new_vid = vid if (vid and (events_recordings_dir / vid).is_file()) else None
 
-                # Ensure album cover exists if we have a valid event snapshot
-                if new_snap and snap_path and row["species_key"]:
+                best_for_cover = clean_path if new_clean else snap_path
+                if best_for_cover and best_for_cover.is_file() and row["species_key"]:
                     cover_name = f"{row['species_key']}.jpg"
                     cover_path = album_dir / cover_name
                     if not cover_path.is_file():
-                        shutil.copy2(snap_path, cover_path)
+                        shutil.copy2(best_for_cover, cover_path)
                         conn.execute(
                             "UPDATE bird_album SET cover_file = ? WHERE species_key = ?",
                             (cover_name, row["species_key"]),
                         )
 
-                if new_snap != snap or new_vid != vid:
+                if new_snap != snap or new_clean != clean_snap or new_vid != vid:
                     conn.execute(
-                        "UPDATE events SET snapshot_file = ?, video_file = ? WHERE id = ?",
-                        (new_snap, new_vid, row["id"]),
+                        "UPDATE events SET snapshot_file = ?, clean_snapshot_file = ?, video_file = ? WHERE id = ?",
+                        (new_snap, new_clean, new_vid, row["id"]),
                     )
-            conn.execute("DELETE FROM events WHERE snapshot_file IS NULL AND video_file IS NULL")
+            conn.execute(
+                "DELETE FROM events WHERE snapshot_file IS NULL AND clean_snapshot_file IS NULL AND video_file IS NULL"
+            )
 
     def upsert_push_subscription(
         self,
@@ -438,6 +463,7 @@ class EventDB:
     @staticmethod
     def _format_event_row(row: sqlite3.Row) -> dict[str, Any]:
         snap = row["snapshot_file"]
+        clean_snap = row["clean_snapshot_file"] if "clean_snapshot_file" in row.keys() else None
         vid = row["video_file"]
         return {
             "id": row["id"],
@@ -449,8 +475,12 @@ class EventDB:
             "species_en": row["species_en"],
             "confidence": row["confidence"],
             "snapshot_file": snap,
+            "clean_snapshot_file": clean_snap,
             "video_file": vid,
             "snapshot_url": f"/api/media/event_snapshots/{snap}" if snap else None,
-            "video_url": f"/api/media/event_recordings/{vid}" if vid else None,
+            "clean_snapshot_url": f"/api/media/event_snapshots/{clean_snap}" if clean_snap else None,
+            "video_url": f"/api/media/recordings/{vid}"
+            if (vid and not vid.startswith("ev_"))
+            else (f"/api/media/event_recordings/{vid}" if vid else None),
             "size_bytes": row["size_bytes"],
         }

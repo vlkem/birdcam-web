@@ -267,14 +267,16 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         confidence,
         settings.default_lang,
     )
-    snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg)
+    snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
+    clean_name, clean_size = camera_service.save_event_snapshot(raw_jpeg, prefix="ev_clean")
 
     event = event_db.add_event(
         source="auto",
         species_key=species_key,
         confidence=confidence,
         snapshot_file=snap_name,
-        size_bytes=snap_size,
+        clean_snapshot_file=clean_name,
+        size_bytes=snap_size + clean_size,
         album_dir=settings.album_dir,
         clean_frame_bytes=raw_jpeg,
     )

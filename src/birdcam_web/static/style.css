@@ -1238,3 +1238,29 @@ body.app-shell {
     border-radius: 50%;
     background: var(--accent, #22c55e);
 }
+
+.modal-variants {
+    display: flex;
+    gap: 6px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border, #334155);
+    background: rgba(15, 23, 42, 0.5);
+    flex-wrap: wrap;
+}
+
+.variant-tab {
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border, #334155);
+    background: transparent;
+    color: var(--text-muted, #94a3b8);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.variant-tab.active {
+    background: var(--accent, #22c55e);
+    border-color: var(--accent, #22c55e);
+    color: #052e16;
+}
