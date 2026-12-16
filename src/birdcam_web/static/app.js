@@ -8,9 +8,21 @@ function t(key, vars = {}) {
     return text;
 }
 
+const isRu = I18N.lang_code === "ru";
+
 const state = {
+    currentView: "live",
     activeTab: "snapshots",
+    eventsLayout: "list",
+    filterDate: "",
+    filterSpecies: "",
+    events: [],
+    eventDates: [],
+    album: [],
+    totalCatalog: 6,
+    latestEventId: null,
     media: { snapshots: [], recordings: [] },
+    mediaSignature: "",
     isRecording: false,
     recordingStartedAt: null,
     selectedItem: null,
@@ -18,11 +30,16 @@ const state = {
     mediaSource: null,
     streamConnected: false,
     userToggledMute: false,
-    mediaSignature: ""
 };
 
-
 const els = {
+    views: {
+        live: document.getElementById("viewLive"),
+        events: document.getElementById("viewEvents"),
+        album: document.getElementById("viewAlbum"),
+        gallery: document.getElementById("viewGallery"),
+    },
+    navItems: document.querySelectorAll(".nav-item"),
     video: document.getElementById("liveVideo"),
     overlay: document.getElementById("videoOverlay"),
     overlayTitle: document.getElementById("overlayTitle"),
@@ -36,8 +53,20 @@ const els = {
     btnSnapshot: document.getElementById("btnSnapshot"),
     btnRecord: document.getElementById("btnRecord"),
     btnMute: document.getElementById("btnMute"),
+    iconMuted: document.getElementById("iconMuted"),
+    iconUnmuted: document.getElementById("iconUnmuted"),
     btnFullscreen: document.getElementById("btnFullscreen"),
     btnReconnect: document.getElementById("btnReconnect"),
+    latestVisitorInfo: document.getElementById("latestVisitorInfo"),
+    latestVisitorText: document.getElementById("latestVisitorText"),
+    btnSimulateBird: document.getElementById("btnSimulateBird"),
+    btnEventsList: document.getElementById("btnEventsList"),
+    btnEventsGrid: document.getElementById("btnEventsGrid"),
+    filterDate: document.getElementById("filterDate"),
+    filterSpecies: document.getElementById("filterSpecies"),
+    eventsContainer: document.getElementById("eventsContainer"),
+    albumProgress: document.getElementById("albumProgress"),
+    albumGrid: document.getElementById("albumGrid"),
     tabSnapshots: document.getElementById("tabSnapshots"),
     tabRecordings: document.getElementById("tabRecordings"),
     countSnapshots: document.getElementById("countSnapshots"),
@@ -50,8 +79,6 @@ const els = {
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
     toast: document.getElementById("toast"),
-    iconMuted: document.getElementById("iconMuted"),
-    iconUnmuted: document.getElementById("iconUnmuted"),
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -88,6 +115,10 @@ function formatDate(iso) {
     });
 }
 
+function speciesName(item) {
+    return (isRu ? item.species_ru || item.name_ru : item.species_en || item.name_en) || "Bird";
+}
+
 async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
     if (resp.status === 401) {
@@ -106,6 +137,24 @@ async function apiFetch(url, options = {}) {
     }
     return resp.json();
 }
+
+function switchView(viewName) {
+    state.currentView = viewName;
+    for (const [name, section] of Object.entries(els.views)) {
+        section.classList.toggle("hidden", name !== viewName);
+    }
+    els.navItems.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.view === viewName);
+    });
+
+    if (viewName === "events") refreshEvents();
+    if (viewName === "album") refreshAlbum();
+    if (viewName === "gallery") refreshMedia();
+}
+
+els.navItems.forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+});
 
 function updateRecordingUI() {
     const label = els.btnRecord.querySelector(".btn-label");
@@ -143,7 +192,6 @@ function startPlaybackWithSmartAudio() {
     updateMuteButton();
 
     els.video.play().catch(() => {
-        // Browser blocked autoplay with audio — start muted and unmute on first interaction
         els.video.muted = true;
         updateMuteButton();
         els.video.play().catch(() => { });
@@ -160,13 +208,9 @@ function startPlaybackWithSmartAudio() {
     });
 }
 
-
 function connectStream() {
     disconnectStream();
-
-    if (!("MediaSource" in window)) {
-        return;
-    }
+    if (!("MediaSource" in window)) return;
 
     const ms = new MediaSource();
     state.mediaSource = ms;
@@ -242,7 +286,7 @@ function disconnectStream() {
 async function refreshStatus() {
     try {
         const data = await apiFetch("/api/status");
-        const { camera, storage } = data;
+        const { camera, storage, latest_event: latest } = data;
 
         els.statusPill.classList.remove("online", "sleeping");
         if (camera.go2rtc_online) {
@@ -268,6 +312,17 @@ async function refreshStatus() {
         els.storageText.textContent = `${storage.used_mb} ${t("mb")} / ${storage.max_gb} ${t("gb")}`;
         els.storageFill.style.width = `${storage.used_percent}%`;
 
+        if (latest) {
+            els.latestVisitorText.textContent = `${speciesName(latest)} · ${formatDate(latest.created_at)}`;
+            if (state.latestEventId !== latest.id) {
+                state.latestEventId = latest.id;
+                if (state.currentView === "events") refreshEvents();
+                if (state.currentView === "album") refreshAlbum();
+            }
+        } else {
+            els.latestVisitorText.textContent = t("no_visitors_yet");
+        }
+
         state.isRecording = camera.is_recording;
         state.recordingStartedAt = camera.recording_started_at ? new Date(camera.recording_started_at) : null;
         updateRecordingUI();
@@ -276,6 +331,174 @@ async function refreshStatus() {
     }
 }
 
+/* EVENTS */
+function populateDateFilter(dates) {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const current = state.filterDate;
+    els.filterDate.innerHTML = `<option value="">${t("all_dates")}</option>`;
+    for (const d of dates) {
+        const opt = document.createElement("option");
+        opt.value = d;
+        opt.textContent = d === todayIso ? `${t("today")} (${d})` : d;
+        els.filterDate.appendChild(opt);
+    }
+    els.filterDate.value = dates.includes(current) ? current : "";
+}
+
+function populateSpeciesFilter(albumItems) {
+    const current = state.filterSpecies;
+    els.filterSpecies.innerHTML = `<option value="">${t("all_species")}</option>`;
+    for (const sp of albumItems) {
+        const opt = document.createElement("option");
+        opt.value = sp.species_key;
+        opt.textContent = `${speciesName(sp)} (${sp.visits_count})`;
+        els.filterSpecies.appendChild(opt);
+    }
+    els.filterSpecies.value = albumItems.some((s) => s.species_key === current) ? current : "";
+}
+
+function renderEvents() {
+    els.eventsContainer.className = state.eventsLayout === "grid" ? "events-grid" : "events-list";
+    els.btnEventsList.classList.toggle("active", state.eventsLayout === "list");
+    els.btnEventsGrid.classList.toggle("active", state.eventsLayout === "grid");
+
+    els.eventsContainer.innerHTML = "";
+    if (state.events.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = t("empty_events");
+        els.eventsContainer.appendChild(empty);
+        return;
+    }
+
+    for (const ev of state.events) {
+        const card = document.createElement("div");
+        card.className = "event-card";
+        card.addEventListener("click", () => {
+            const mediaUrl = ev.video_url || ev.snapshot_url;
+            const mediaFile = ev.video_file || ev.snapshot_file;
+            if (!mediaUrl || !mediaFile) return;
+            openModal({
+                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
+                filename: mediaFile,
+                url: mediaUrl,
+                media_type: ev.video_file ? "recordings" : "snapshots",
+            });
+        });
+
+        const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
+        const info = document.createElement("div");
+        info.className = "event-info";
+        info.innerHTML = `
+            <div class="event-title-row">
+                <span class="event-species">${speciesName(ev)}</span>
+                ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+            </div>
+            <div class="event-time">${formatDate(ev.created_at)}</div>
+        `;
+
+        const thumb = document.createElement("div");
+        thumb.className = "event-thumb";
+        if (ev.snapshot_url) {
+            const img = document.createElement("img");
+            img.src = ev.snapshot_url;
+            img.alt = speciesName(ev);
+            img.loading = "lazy";
+            thumb.appendChild(img);
+        } else {
+            thumb.textContent = "🐦";
+        }
+
+        card.append(info, thumb);
+        els.eventsContainer.appendChild(card);
+    }
+}
+
+async function refreshEvents() {
+    try {
+        const params = new URLSearchParams();
+        if (state.filterDate) params.set("date", state.filterDate);
+        if (state.filterSpecies) params.set("species", state.filterSpecies);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+
+        const [eventsData, albumData] = await Promise.all([
+            apiFetch(`/api/events${qs}`),
+            apiFetch("/api/album"),
+        ]);
+        state.events = eventsData.events || [];
+        state.eventDates = eventsData.dates || [];
+        state.album = albumData.species || [];
+        state.totalCatalog = albumData.total_catalog || 6;
+
+        populateDateFilter(state.eventDates);
+        populateSpeciesFilter(state.album);
+        renderEvents();
+    } catch {
+        // handled in apiFetch
+    }
+}
+
+/* BIRD ALBUM */
+function renderAlbum() {
+    els.albumProgress.textContent = t("album_progress", {
+        found: state.album.length,
+        total: state.totalCatalog,
+    });
+    els.albumGrid.innerHTML = "";
+
+    if (state.album.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = t("empty_album");
+        els.albumGrid.appendChild(empty);
+        return;
+    }
+
+    for (const sp of state.album) {
+        const card = document.createElement("div");
+        card.className = "album-card";
+
+        const diet = isRu ? sp.diet_ru : sp.diet_en;
+        const fact = isRu ? sp.fact_ru : sp.fact_en;
+
+        card.innerHTML = `
+            <div class="album-cover">
+                ${sp.cover_url ? `<img src="${sp.cover_url}" alt="${speciesName(sp)}" loading="lazy">` : "🐦"}
+                <span class="album-visits">${t("visits_badge", { count: sp.visits_count })}</span>
+            </div>
+            <div class="album-body">
+                <h3 class="album-title">${speciesName(sp)}</h3>
+                <div class="album-detail"><strong>${t("diet_label")}:</strong> ${diet}</div>
+                <div class="album-detail"><strong>${t("fact_label")}:</strong> ${fact}</div>
+                <div class="album-footer">
+                    <span>${t("last_seen_label")}: ${formatDate(sp.last_seen)}</span>
+                    <button type="button" class="btn btn-sm album-jump-btn">${t("view_visits_btn")}</button>
+                </div>
+            </div>
+        `;
+
+        card.querySelector(".album-jump-btn").addEventListener("click", () => {
+            state.filterSpecies = sp.species_key;
+            state.filterDate = "";
+            switchView("events");
+        });
+
+        els.albumGrid.appendChild(card);
+    }
+}
+
+async function refreshAlbum() {
+    try {
+        const data = await apiFetch("/api/album");
+        state.album = data.species || [];
+        state.totalCatalog = data.total_catalog || 6;
+        renderAlbum();
+    } catch {
+        // handled in apiFetch
+    }
+}
+
+/* GALLERY */
 function renderGallery() {
     const items = state.media[state.activeTab] || [];
     els.countSnapshots.textContent = state.media.snapshots.length;
@@ -330,14 +553,14 @@ function renderGallery() {
     }
 }
 
-async function refreshMedia() {
+async function refreshMedia(force = false) {
     try {
         const data = await apiFetch("/api/media");
         const signature = JSON.stringify({
             s: (data.snapshots || []).map((i) => i.filename),
             r: (data.recordings || []).map((i) => i.filename),
         });
-        if (signature === state.mediaSignature) return;
+        if (!force && signature === state.mediaSignature) return;
         state.mediaSignature = signature;
         state.media = data;
         renderGallery();
@@ -346,10 +569,9 @@ async function refreshMedia() {
     }
 }
 
-
 function openModal(item) {
     state.selectedItem = item;
-    els.modalTitle.textContent = item.filename;
+    els.modalTitle.textContent = item.title || item.filename;
     els.modalDownload.href = `${item.url}?download=true`;
     els.modalBody.innerHTML = "";
 
@@ -376,13 +598,51 @@ function closeModal() {
     state.selectedItem = null;
 }
 
+/* EVENT LISTENERS */
+els.latestVisitorInfo.addEventListener("click", () => switchView("events"));
+
+if (els.btnSimulateBird) {
+    els.btnSimulateBird.addEventListener("click", async () => {
+        els.btnSimulateBird.disabled = true;
+        try {
+            const ev = await apiFetch("/api/events/simulate", { method: "POST" });
+            showToast(t("toast_bird_detected", { species: speciesName(ev) }));
+            await Promise.all([refreshStatus(), refreshMedia(true)]);
+        } catch (err) {
+            showToast(err.message, true);
+        } finally {
+            els.btnSimulateBird.disabled = false;
+        }
+    });
+}
+
+els.btnEventsList.addEventListener("click", () => {
+    state.eventsLayout = "list";
+    renderEvents();
+});
+
+els.btnEventsGrid.addEventListener("click", () => {
+    state.eventsLayout = "grid";
+    renderEvents();
+});
+
+els.filterDate.addEventListener("change", () => {
+    state.filterDate = els.filterDate.value;
+    refreshEvents();
+});
+
+els.filterSpecies.addEventListener("change", () => {
+    state.filterSpecies = els.filterSpecies.value;
+    refreshEvents();
+});
+
 els.btnSnapshot.addEventListener("click", async () => {
     els.btnSnapshot.disabled = true;
     try {
         await apiFetch("/api/snapshot", { method: "POST" });
         showToast(t("toast_snapshot_saved"));
         state.activeTab = "snapshots";
-        await Promise.all([refreshMedia(), refreshStatus()]);
+        await Promise.all([refreshMedia(true), refreshStatus()]);
     } catch (err) {
         showToast(err.message, true);
     } finally {
@@ -401,7 +661,7 @@ els.btnRecord.addEventListener("click", async () => {
             showToast(t("toast_record_saved"));
             state.activeTab = "recordings";
         }
-        await Promise.all([refreshStatus(), refreshMedia()]);
+        await Promise.all([refreshStatus(), refreshMedia(true)]);
     } catch (err) {
         showToast(err.message, true);
     } finally {
@@ -450,12 +710,13 @@ els.modalDelete.addEventListener("click", async () => {
         await apiFetch(state.selectedItem.url, { method: "DELETE" });
         showToast(t("toast_deleted"));
         closeModal();
-        await Promise.all([refreshMedia(), refreshStatus()]);
+        await Promise.all([refreshMedia(true), refreshStatus(), refreshEvents(), refreshAlbum()]);
     } catch (err) {
         showToast(err.message, true);
     }
 });
 
+updateMuteButton();
 refreshStatus();
 refreshMedia();
 setInterval(refreshStatus, 5000);
