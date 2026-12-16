@@ -172,23 +172,23 @@ body {
     gap: 8px;
     padding: 10px 16px;
     border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border: 1px solid #3b4d68;
+    background: #253349;
     color: var(--text);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.15s ease, transform 0.1s ease;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
     text-decoration: none;
     white-space: nowrap;
-}
-
-.btn:hover:not(:disabled) {
-    background: var(--surface-hover);
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    user-select: none;
 }
 
 .btn:active:not(:disabled) {
-    transform: scale(0.98);
+    transform: scale(0.97);
+    background: #2f405b;
 }
 
 .btn:disabled {
@@ -202,26 +202,59 @@ body {
     color: #052e16;
 }
 
-.btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-}
-
 .btn-danger {
     background: var(--danger);
     border-color: var(--danger);
     color: #fff;
 }
 
-.btn-danger:hover:not(:disabled) {
-    background: var(--danger-hover);
-}
-
 .btn-ghost {
     background: transparent;
+    border-color: var(--border);
     padding: 8px 12px;
     font-size: 13px;
     color: var(--text-muted);
 }
+
+/* Record button indicator (red dot when idle, white square when recording) */
+#btnRecord::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--danger);
+    flex-shrink: 0;
+    transition: background 0.15s ease, border-radius 0.15s ease;
+}
+
+#btnRecord.btn-danger::before {
+    border-radius: 2px;
+    background: #fff;
+}
+
+/* Apply hover effects only on devices with a mouse */
+@media (hover: hover) and (pointer: fine) {
+    .btn:hover:not(:disabled) {
+        background: #2f405b;
+        border-color: #4c6282;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+        background: var(--danger-hover);
+        border-color: var(--danger-hover);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+        background: var(--surface-hover);
+        color: var(--text);
+    }
+}
+
 
 /* Player card */
 .player-card {

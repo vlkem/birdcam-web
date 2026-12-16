@@ -107,13 +107,11 @@ async function apiFetch(url, options = {}) {
 function updateRecordingUI() {
     if (state.isRecording) {
         els.btnRecord.textContent = t("stop_record_btn");
-        els.btnRecord.classList.remove("btn-primary");
         els.btnRecord.classList.add("btn-danger");
         els.recBadge.classList.remove("hidden");
     } else {
         els.btnRecord.textContent = t("record_btn");
         els.btnRecord.classList.remove("btn-danger");
-        els.btnRecord.classList.add("btn-primary");
         els.recBadge.classList.add("hidden");
         els.recTimer.textContent = "00:00";
     }
