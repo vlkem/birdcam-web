@@ -1,20 +1,54 @@
 import asyncio
-import base64
 import contextlib
+import io
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image, ImageDraw
 
 from birdcam_web.config import settings
 from birdcam_web.storage import MediaItem, enforce_gallery_quota
 
-DEMO_FALLBACK_JPEG = base64.b64decode(
-    "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////"
-    "////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA="
-)
+_DEMO_FRAME_CACHE: bytes | None = None
+
+
+def _get_demo_fallback_jpeg() -> bytes:
+    """Render a clean 640x360 winter feeder demo frame instead of a 1x1 pixel."""
+    global _DEMO_FRAME_CACHE
+    if _DEMO_FRAME_CACHE is not None:
+        return _DEMO_FRAME_CACHE
+
+    img = Image.new("RGB", (640, 360), (26, 42, 68))
+    draw = ImageDraw.Draw(img)
+
+    # Sky & snowy background
+    draw.rectangle([0, 0, 640, 260], fill=(32, 52, 82))
+    draw.rectangle([0, 260, 640, 360], fill=(208, 222, 236))
+
+    # Wooden feeder tray & roof
+    draw.rectangle([130, 255, 510, 276], fill=(108, 76, 48))
+    draw.rectangle([155, 72, 172, 255], fill=(90, 62, 40))
+    draw.rectangle([468, 72, 485, 255], fill=(90, 62, 40))
+    draw.polygon([(105, 82), (320, 24), (535, 82)], fill=(126, 88, 56))
+
+    # Stylized bird perched on feeder center
+    draw.ellipse([255, 145, 385, 248], fill=(234, 198, 68))  # yellow belly
+    draw.polygon([(235, 195), (275, 165), (280, 228)], fill=(64, 82, 104))  # wing/tail
+    draw.rectangle([314, 152, 332, 246], fill=(20, 24, 32))  # dark breast stripe
+    draw.ellipse([292, 104, 356, 162], fill=(20, 24, 32))  # head cap
+    draw.ellipse([312, 122, 346, 150], fill=(244, 247, 250))  # white cheek
+    draw.polygon([(354, 128), (374, 134), (354, 140)], fill=(45, 52, 64))  # beak
+    draw.line([(306, 245), (302, 258)], fill=(40, 46, 56), width=3)
+    draw.line([(336, 245), (340, 258)], fill=(40, 46, 56), width=3)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    _DEMO_FRAME_CACHE = buf.getvalue()
+    return _DEMO_FRAME_CACHE
 
 
 class CameraService:
@@ -66,7 +100,7 @@ class CameraService:
 
         if image_bytes is None:
             if settings.camera_mode == "demo":
-                return DEMO_FALLBACK_JPEG
+                return _get_demo_fallback_jpeg()
             raise RuntimeError("Camera stream is unavailable or sleeping")
         return image_bytes
 
@@ -99,49 +133,96 @@ class CameraService:
         output_path.write_bytes(jpeg_bytes)
         return filename, output_path.stat().st_size
 
-    async def record_event_clip(self, duration_sec: int = 15) -> tuple[str, int] | None:
-        if self._auto_clip_lock.locked():
+    async def record_event_clip(
+        self,
+        duration_sec: int = 15,
+        demo_frame_bytes: bytes | None = None,
+    ) -> tuple[str, int] | None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
             return None
 
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin or not await self._is_go2rtc_online():
+        go2rtc_online = await self._is_go2rtc_online()
+        if go2rtc_online and self._auto_clip_lock.locked():
+            return None
+        if not go2rtc_online and settings.camera_mode != "demo":
             return None
 
         async with self._auto_clip_lock:
             now = datetime.now(tz=UTC)
-            timestamp = now.strftime("%Y%m%d_%H%M%S")
+            timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:19]
             filename = f"ev_clip_{timestamp}.mp4"
             settings.events_recordings_dir.mkdir(parents=True, exist_ok=True)
             output_path = settings.events_recordings_dir / filename
+            tmp_frame_path: Path | None = None
 
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-rtsp_transport",
-                "tcp",
-                "-i",
-                "rtsp://127.0.0.1:8554/birdcam",
-                "-t",
-                str(duration_sec),
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(output_path),
-            ]
+            try:
+                if go2rtc_online:
+                    cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-rtsp_transport",
+                        "tcp",
+                        "-i",
+                        "rtsp://127.0.0.1:8554/birdcam",
+                        "-t",
+                        str(duration_sec),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(output_path),
+                    ]
+                else:
+                    clip_dur = str(min(max(duration_sec, 3), 5))
+                    frame_data = demo_frame_bytes or _get_demo_fallback_jpeg()
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+                        tmp.write(frame_data)
+                        tmp_frame_path = Path(tmp.name)
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=duration_sec + 10.0)
+                    cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-loop",
+                        "1",
+                        "-framerate",
+                        "15",
+                        "-i",
+                        str(tmp_frame_path),
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=660:sample_rate=44100",
+                        "-t",
+                        clip_dur,
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-movflags",
+                        "+faststart",
+                        str(output_path),
+                    ]
 
-            if proc.returncode is None:
-                proc.terminate()
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    await asyncio.wait_for(proc.wait(), timeout=duration_sec + 10.0)
+
+                if proc.returncode is None:
+                    proc.terminate()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+            finally:
+                if tmp_frame_path is not None:
+                    tmp_frame_path.unlink(missing_ok=True)
 
             if not output_path.is_file() or output_path.stat().st_size == 0:
                 output_path.unlink(missing_ok=True)

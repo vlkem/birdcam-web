@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=7">
+    <link rel="stylesheet" href="/static/style.css?v=8">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -47,7 +47,6 @@
                         </svg>
                     </button>
 
-
                     <div class="lang-switch" role="group" aria-label="Language">
                         <button type="button" class="lang-btn {% if lang == 'ru' %}active{% endif %}"
                             data-lang="ru">RU</button>
@@ -71,6 +70,11 @@
                             <span id="recTimer">00:00</span>
                         </div>
 
+                        <div id="talkBadge" class="talk-badge hidden">
+                            <span class="talk-dot"></span>
+                            <span>{{ t.talk_badge }}</span>
+                        </div>
+
                         <video id="liveVideo" autoplay playsinline muted></video>
 
                         <div id="videoOverlay" class="video-overlay">
@@ -92,6 +96,17 @@
 
                         <button id="btnRecord" type="button" class="btn">
                             <span class="btn-label">{{ t.record_btn }}</span>
+                        </button>
+
+                        <button id="btnMic" type="button" class="btn">
+                            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                <line x1="12" y1="19" x2="12" y2="23" />
+                                <line x1="8" y1="23" x2="16" y2="23" />
+                            </svg>
+                            <span class="btn-label">{{ t.mic_btn }}</span>
                         </button>
 
                         <button id="btnMute" type="button" class="btn">
@@ -298,7 +313,7 @@
     <div id="toast" class="toast hidden"></div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=7"></script>
+    <script src="/static/app.js?v=8"></script>
 </body>
 
 </html>

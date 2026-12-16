@@ -240,7 +240,10 @@ async def api_push_unsubscribe(payload: PushUnsubscribeRequest) -> dict[str, str
 
 
 @app.post("/api/events/simulate", dependencies=[Depends(require_auth)])
-async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any]:
+async def api_simulate_event(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
     if settings.camera_mode != "demo":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -255,9 +258,10 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
             detail=str(exc),
         ) from exc
 
+    lang = get_lang(request)
     species_key = random.choice(list(SPECIES_CATALOG.keys()))
     confidence = round(random.uniform(0.89, 0.99), 2)
-    demo_box = BirdBox(x1=150, y1=80, x2=490, y2=290, confidence=confidence)
+    demo_box = BirdBox(x1=225, y1=96, x2=405, y2=262, confidence=confidence)
 
     annotated_jpeg = await asyncio.to_thread(
         draw_detection_overlay,
@@ -265,10 +269,18 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         [demo_box],
         species_key,
         confidence,
-        settings.default_lang,
+        lang,
     )
     snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
     clean_name, clean_size = camera_service.save_event_snapshot(raw_jpeg, prefix="ev_clean")
+
+    status_info = await camera_service.get_status()
+    clip_name: str | None = None
+    clip_size = 0
+    if not status_info["go2rtc_online"]:
+        clip = await camera_service.record_event_clip(duration_sec=4, demo_frame_bytes=raw_jpeg)
+        if clip is not None:
+            clip_name, clip_size = clip
 
     event = event_db.add_event(
         source="auto",
@@ -276,7 +288,8 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         confidence=confidence,
         snapshot_file=snap_name,
         clean_snapshot_file=clean_name,
-        size_bytes=snap_size + clean_size,
+        video_file=clip_name,
+        size_bytes=snap_size + clean_size + clip_size,
         album_dir=settings.album_dir,
         clean_frame_bytes=raw_jpeg,
     )
@@ -285,7 +298,8 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         event_db.unlink_media_file(pruned_file, manual_delete=False)
 
     background_tasks.add_task(push_service.notify_bird_event, event, event_db)
-    background_tasks.add_task(detector_worker._record_and_attach_clip, int(event["id"]), 6)
+    if status_info["go2rtc_online"]:
+        background_tasks.add_task(detector_worker._record_and_attach_clip, int(event["id"]), 6)
     return event
 
 

@@ -20,20 +20,30 @@ const state = {
     recentEvents: [],
     eventDates: [],
     album: [],
-    totalCatalog: 6,
+    totalCatalog: 12,
     latestEventId: null,
     media: { snapshots: [], recordings: [] },
     mediaSignature: "",
     selectionMode: false,
-    selectedMap: new Map(), // key: "media_type:filename" -> { media_type, filename, url }
+    selectionEnteredAt: 0,
+    selectedMap: new Map(), // key -> { media_type, filename, url, all_files? }
     isRecording: false,
     recordingStartedAt: null,
+    go2rtcOnline: false,
+    isTalking: false,
+    talkStream: null,
+    talkPc: null,
+    talkWs: null,
+    wasMutedBeforeTalk: true,
     selectedItem: null,
     ws: null,
     mediaSource: null,
     streamConnected: false,
     userToggledMute: false,
 };
+
+let selectionHistoryPushed = false;
+let ignoringNextPopState = false;
 
 const els = {
     views: {
@@ -51,10 +61,12 @@ const els = {
     statusText: document.getElementById("statusText"),
     recBadge: document.getElementById("recBadge"),
     recTimer: document.getElementById("recTimer"),
+    talkBadge: document.getElementById("talkBadge"),
     storageText: document.getElementById("storageText"),
     storageFill: document.getElementById("storageFill"),
     btnSnapshot: document.getElementById("btnSnapshot"),
     btnRecord: document.getElementById("btnRecord"),
+    btnMic: document.getElementById("btnMic"),
     btnMute: document.getElementById("btnMute"),
     iconMuted: document.getElementById("iconMuted"),
     iconUnmuted: document.getElementById("iconUnmuted"),
@@ -91,7 +103,7 @@ const els = {
     modalClose: document.getElementById("modalClose"),
     toast: document.getElementById("toast"),
     modalPromote: document.getElementById("modalPromote"),
-    modalVariants: document.getElementById("modalVariants")
+    modalVariants: document.getElementById("modalVariants"),
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -151,21 +163,9 @@ async function apiFetch(url, options = {}) {
     return resp.json();
 }
 
-/* MULTI-SELECT HELPERS */
+/* MULTI-SELECT HELPERS (History Back Swipe + Click Outside + Escape) */
 function makeSelectKey(mediaType, filename) {
     return `${mediaType}:${filename}`;
-}
-
-function exitSelectionMode() {
-    state.selectionMode = false;
-    state.selectedMap.clear();
-    document.body.classList.remove("selection-active");
-    els.selectionBar.classList.add("hidden");
-    document.querySelectorAll(".selectable-card.is-selected").forEach((el) => {
-        el.classList.remove("is-selected");
-        const check = el.querySelector(".select-check");
-        if (check) check.textContent = "";
-    });
 }
 
 function updateSelectionUI() {
@@ -175,12 +175,84 @@ function updateSelectionUI() {
     els.selectionCount.textContent = t("selected_count", { count });
     els.btnBatchDownload.disabled = count === 0;
     els.btnBatchDelete.disabled = count === 0;
+
+    const btnText = state.selectionMode ? t("cancel_btn") : t("select_btn");
+    els.btnSelectEvents.textContent = btnText;
+    els.btnSelectGallery.textContent = btnText;
 }
+
+function enterSelectionMode() {
+    if (state.selectionMode) return;
+    state.selectionMode = true;
+    state.selectionEnteredAt = Date.now();
+    if (!window.history.state?.birdcamSelection) {
+        window.history.pushState({ ...(window.history.state || {}), birdcamSelection: true }, "");
+        selectionHistoryPushed = true;
+    }
+    updateSelectionUI();
+}
+
+function exitSelectionMode(fromPopState = false) {
+    if (!state.selectionMode && state.selectedMap.size === 0) return;
+
+    state.selectionMode = false;
+    state.selectedMap.clear();
+    document.querySelectorAll(".selectable-card.is-selected").forEach((el) => {
+        el.classList.remove("is-selected");
+        const check = el.querySelector(".select-check");
+        if (check) check.textContent = "";
+    });
+    updateSelectionUI();
+
+    if (!fromPopState && selectionHistoryPushed) {
+        selectionHistoryPushed = false;
+        if (window.history.state?.birdcamSelection) {
+            ignoringNextPopState = true;
+            window.history.back();
+        }
+    }
+}
+
+window.addEventListener("popstate", () => {
+    if (ignoringNextPopState) {
+        ignoringNextPopState = false;
+        return;
+    }
+    if (!els.modal.classList.contains("hidden")) {
+        closeModal();
+        return;
+    }
+    if (state.selectionMode) {
+        selectionHistoryPushed = false;
+        exitSelectionMode(true);
+    }
+});
+
+document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!els.modal.classList.contains("hidden")) {
+        closeModal();
+    } else if (state.selectionMode) {
+        exitSelectionMode();
+    }
+});
+
+// Tap / click on empty space outside cards & controls exits multi-select mode
+document.addEventListener("click", (e) => {
+    if (!state.selectionMode) return;
+    if (Date.now() - state.selectionEnteredAt < 350) return;
+    const interactive = e.target.closest(
+        ".selectable-card, #selectionBar, .bottom-nav, .modal-content, button, a, select, input, label"
+    );
+    if (!interactive) {
+        exitSelectionMode();
+    }
+});
 
 function toggleCardSelection(card, itemRef) {
     if (!itemRef || !itemRef.filename) return;
     if (!state.selectionMode) {
-        state.selectionMode = true;
+        enterSelectionMode();
     }
     const key = makeSelectKey(itemRef.media_type, itemRef.filename);
     const check = card.querySelector(".select-check");
@@ -276,6 +348,9 @@ function attachSelectableBehavior(card, itemRef, onNormalClick) {
 
 function switchView(viewName) {
     exitSelectionMode();
+    if (viewName !== "live" && state.isTalking) {
+        stopTalkback(false);
+    }
     state.currentView = viewName;
     for (const [name, section] of Object.entries(els.views)) {
         section.classList.toggle("hidden", name !== viewName);
@@ -330,6 +405,140 @@ function startPlaybackWithSmartAudio() {
     els.video.play().catch(() => { });
 }
 
+/* TWO-WAY AUDIO (MICROPHONE -> CAMERA SPEAKER VIA GO2RTC WEBRTC) */
+function updateMicUI() {
+    if (!els.btnMic) return;
+    const label = els.btnMic.querySelector(".btn-label");
+    label.textContent = state.isTalking ? t("stop_mic_btn") : t("mic_btn");
+    els.btnMic.classList.toggle("btn-mic-active", state.isTalking);
+    els.talkBadge.classList.toggle("hidden", !state.isTalking);
+}
+
+function stopTalkback(notify = true) {
+    if (state.talkWs) {
+        try {
+            state.talkWs.close();
+        } catch {
+            // ignore
+        }
+        state.talkWs = null;
+    }
+    if (state.talkPc) {
+        try {
+            state.talkPc.close();
+        } catch {
+            // ignore
+        }
+        state.talkPc = null;
+    }
+    if (state.talkStream) {
+        state.talkStream.getTracks().forEach((track) => track.stop());
+        state.talkStream = null;
+    }
+    const wasActive = state.isTalking;
+    state.isTalking = false;
+    if (wasActive && !state.wasMutedBeforeTalk) {
+        els.video.muted = false;
+        updateMuteButton();
+    }
+    updateMicUI();
+    if (wasActive && notify) {
+        showToast(t("toast_mic_stopped"));
+    }
+}
+
+async function startTalkback() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showToast(t("toast_mic_https"), true);
+        return;
+    }
+
+    let micStream;
+    try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+            },
+            video: false,
+        });
+    } catch {
+        showToast(t("toast_mic_denied"), true);
+        return;
+    }
+
+    state.wasMutedBeforeTalk = els.video.muted;
+    els.video.muted = true;
+    updateMuteButton();
+
+    state.talkStream = micStream;
+    state.isTalking = true;
+    updateMicUI();
+
+    if (!state.go2rtcOnline) {
+        showToast(t("toast_mic_demo"));
+        return;
+    }
+
+    try {
+        const pc = new RTCPeerConnection({
+            iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        });
+        state.talkPc = pc;
+
+        micStream.getAudioTracks().forEach((track) => {
+            pc.addTrack(track, micStream);
+        });
+
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+        state.talkWs = ws;
+
+        pc.addEventListener("icecandidate", (ev) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const candidate = ev.candidate ? ev.candidate.candidate : "";
+            ws.send(JSON.stringify({ type: "webrtc/candidate", value: candidate }));
+        });
+
+        ws.onopen = async () => {
+            try {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                ws.send(JSON.stringify({ type: "webrtc/offer", value: offer.sdp }));
+                showToast(t("toast_mic_started"));
+            } catch (err) {
+                showToast(err.message || "WebRTC error", true);
+                stopTalkback(false);
+            }
+        };
+
+        ws.onmessage = async (event) => {
+            if (typeof event.data !== "string") return;
+            try {
+                const msg = JSON.parse(event.data);
+                if (msg.type === "webrtc/answer" && msg.value) {
+                    await pc.setRemoteDescription({ type: "answer", sdp: msg.value });
+                } else if (msg.type === "webrtc/candidate" && msg.value) {
+                    await pc.addIceCandidate({ candidate: msg.value, sdpMid: "0" }).catch(() => { });
+                }
+            } catch {
+                // ignore non-json frames
+            }
+        };
+
+        ws.onerror = () => {
+            stopTalkback(false);
+        };
+    } catch (err) {
+        showToast(err.message || "Microphone error", true);
+        stopTalkback(false);
+    }
+}
+
+window.addEventListener("pagehide", () => {
+    if (state.isTalking) stopTalkback(false);
+});
 
 function connectStream() {
     disconnectStream();
@@ -406,6 +615,24 @@ function disconnectStream() {
     els.video.load();
 }
 
+function buildEventFilesList(ev) {
+    const files = [];
+    if (ev.video_file && ev.video_url) {
+        files.push({ media_type: "event_recordings", filename: ev.video_file, url: ev.video_url });
+    }
+    if (ev.clean_snapshot_file && ev.clean_snapshot_url) {
+        files.push({
+            media_type: "event_snapshots",
+            filename: ev.clean_snapshot_file,
+            url: ev.clean_snapshot_url,
+        });
+    }
+    if (ev.snapshot_file && ev.snapshot_url) {
+        files.push({ media_type: "event_snapshots", filename: ev.snapshot_file, url: ev.snapshot_url });
+    }
+    return files;
+}
+
 function renderRecentVisitors(recent) {
     els.recentVisitorsList.innerHTML = "";
     if (!recent || recent.length === 0) {
@@ -420,11 +647,12 @@ function renderRecentVisitors(recent) {
         const row = document.createElement("div");
         row.className = "recent-item";
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
+        const thumbSrc = ev.snapshot_url || ev.clean_snapshot_url;
 
         row.innerHTML = `
             <div class="recent-item-left">
                 <div class="recent-thumb">
-                    ${ev.snapshot_url ? `<img src="${ev.snapshot_url}" alt="${speciesName(ev)}" loading="lazy">` : "🐦"}
+                    ${thumbSrc ? `<img src="${thumbSrc}" alt="${speciesName(ev)}" loading="lazy">` : "🐦"}
                 </div>
                 <span class="recent-title">${speciesName(ev)}</span>
                 ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
@@ -433,15 +661,7 @@ function renderRecentVisitors(recent) {
         `;
 
         row.addEventListener("click", () => {
-            const mediaUrl = ev.video_url || ev.snapshot_url;
-            const mediaFile = ev.video_file || ev.snapshot_file;
-            if (!mediaUrl || !mediaFile) return;
-            openEventModal({
-                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
-                filename: mediaFile,
-                url: mediaUrl,
-                media_type: ev.video_file ? "event_recordings" : "event_snapshots",
-            });
+            openEventModal(ev);
         });
 
         els.recentVisitorsList.appendChild(row);
@@ -453,6 +673,7 @@ async function refreshStatus() {
         const data = await apiFetch("/api/status");
         const { camera, storage, recent_events: recent = [] } = data;
 
+        state.go2rtcOnline = Boolean(camera.go2rtc_online);
         els.statusPill.classList.remove("online", "sleeping");
         if (camera.go2rtc_online) {
             els.statusPill.classList.add("online");
@@ -477,7 +698,9 @@ async function refreshStatus() {
         els.storageText.textContent = `${storage.used_mb} ${t("mb")} / ${storage.max_gb} ${t("gb")}`;
         els.storageFill.style.width = `${storage.used_percent}%`;
 
-        const sig = JSON.stringify(recent.map((r) => r.id));
+        const sig = JSON.stringify(
+            recent.map((r) => [r.id, r.video_file, r.snapshot_file, r.clean_snapshot_file])
+        );
         if (sig !== state.latestEventId) {
             state.latestEventId = sig;
             state.recentEvents = recent;
@@ -546,10 +769,9 @@ function renderEvents() {
         const card = document.createElement("div");
         card.className = "event-card";
 
-        const mediaUrl = ev.video_url || ev.snapshot_url;
-        const mediaFile = ev.video_file || ev.snapshot_file;
-        const mediaType = ev.video_file ? "event_recordings" : "event_snapshots";
-        const itemRef = mediaFile ? { media_type: mediaType, filename: mediaFile, url: mediaUrl } : null;
+        const allFiles = buildEventFilesList(ev);
+        const primary = allFiles[0] || null;
+        const itemRef = primary ? { ...primary, all_files: allFiles } : null;
 
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
         const info = document.createElement("div");
@@ -564,9 +786,10 @@ function renderEvents() {
 
         const thumb = document.createElement("div");
         thumb.className = "event-thumb";
-        if (ev.snapshot_url) {
+        const thumbUrl = ev.snapshot_url || ev.clean_snapshot_url;
+        if (thumbUrl) {
             const img = document.createElement("img");
-            img.src = ev.snapshot_url;
+            img.src = thumbUrl;
             img.alt = speciesName(ev);
             img.loading = "lazy";
             thumb.appendChild(img);
@@ -576,13 +799,7 @@ function renderEvents() {
 
         card.append(info, thumb);
         attachSelectableBehavior(card, itemRef, () => {
-            if (!mediaUrl || !mediaFile) return;
-            openEventModal({
-                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
-                filename: mediaFile,
-                url: mediaUrl,
-                media_type: mediaType,
-            });
+            openEventModal(ev);
         });
 
         els.eventsContainer.appendChild(card);
@@ -603,7 +820,7 @@ async function refreshEvents() {
         state.events = eventsData.events || [];
         state.eventDates = eventsData.dates || [];
         state.album = albumData.species || [];
-        state.totalCatalog = albumData.total_catalog || 6;
+        state.totalCatalog = albumData.total_catalog || 12;
 
         populateDateFilter(state.eventDates);
         populateSpeciesFilter(state.album);
@@ -666,7 +883,7 @@ async function refreshAlbum() {
     try {
         const data = await apiFetch("/api/album");
         state.album = data.species || [];
-        state.totalCatalog = data.total_catalog || 6;
+        state.totalCatalog = data.total_catalog || 12;
         renderAlbum();
     } catch {
         // handled in apiFetch
@@ -776,7 +993,7 @@ function openModal(item, variants = null) {
     els.modalTitle.textContent = item.title || item.filename;
     els.modalVariants.innerHTML = "";
 
-    if (variants && variants.length > 1) {
+    if (variants && variants.length >= 1) {
         els.modalVariants.classList.remove("hidden");
         variants.forEach((v, idx) => {
             const btn = document.createElement("button");
@@ -839,34 +1056,41 @@ function closeModal() {
     state.selectedItem = null;
 }
 
-
 /* BATCH ACTIONS */
 function toggleSelectionModeBtn() {
     if (state.selectionMode) {
         exitSelectionMode();
     } else {
-        state.selectionMode = true;
-        updateSelectionUI();
+        enterSelectionMode();
     }
 }
 
 els.btnSelectEvents.addEventListener("click", toggleSelectionModeBtn);
 els.btnSelectGallery.addEventListener("click", toggleSelectionModeBtn);
-els.btnSelectionCancel.addEventListener("click", exitSelectionMode);
+els.btnSelectionCancel.addEventListener("click", () => exitSelectionMode());
 
 els.btnBatchDelete.addEventListener("click", async () => {
-    const items = Array.from(state.selectedMap.values());
-    if (items.length === 0) return;
-    if (!confirm(t("confirm_batch_delete", { count: items.length }))) return;
+    const selectedEntries = Array.from(state.selectedMap.values());
+    if (selectedEntries.length === 0) return;
+    if (!confirm(t("confirm_batch_delete", { count: selectedEntries.length }))) return;
+
+    const payloadItems = [];
+    for (const entry of selectedEntries) {
+        if (entry.all_files && entry.all_files.length > 0) {
+            for (const f of entry.all_files) {
+                payloadItems.push({ media_type: f.media_type, filename: f.filename });
+            }
+        } else {
+            payloadItems.push({ media_type: entry.media_type, filename: entry.filename });
+        }
+    }
 
     els.btnBatchDelete.disabled = true;
     try {
         const res = await apiFetch("/api/media/batch-delete", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                items: items.map((i) => ({ media_type: i.media_type, filename: i.filename })),
-            }),
+            body: JSON.stringify({ items: payloadItems }),
         });
         exitSelectionMode();
         showToast(t("toast_batch_deleted", { count: res.deleted }));
@@ -882,7 +1106,7 @@ els.btnBatchDownload.addEventListener("click", async () => {
     const items = Array.from(state.selectedMap.values());
     if (items.length === 0) return;
 
-    if (items.length === 1) {
+    if (items.length === 1 && (!items[0].all_files || items[0].all_files.length <= 1)) {
         const link = document.createElement("a");
         link.href = `${items[0].url}?download=true`;
         link.download = items[0].filename;
@@ -893,14 +1117,24 @@ els.btnBatchDownload.addEventListener("click", async () => {
         return;
     }
 
+    const downloadFiles = [];
+    for (const entry of items) {
+        if (entry.all_files && entry.all_files.length > 0) {
+            for (const f of entry.all_files) downloadFiles.push(f);
+        } else {
+            downloadFiles.push(entry);
+        }
+    }
+
     els.btnBatchDownload.disabled = true;
     try {
-        // On mobile browsers supporting file share, allow saving multiple snapshots directly to Photos
-        const allPhotos = items.length <= 10 && items.every((i) => i.media_type.endsWith("snapshots"));
+        const allPhotos =
+            downloadFiles.length <= 10 &&
+            downloadFiles.every((i) => i.media_type.endsWith("snapshots"));
         if (allPhotos && navigator.canShare) {
             try {
                 const files = await Promise.all(
-                    items.map(async (i) => {
+                    downloadFiles.map(async (i) => {
                         const r = await fetch(i.url);
                         const blob = await r.blob();
                         return new File([blob], i.filename, { type: blob.type || "image/jpeg" });
@@ -916,12 +1150,11 @@ els.btnBatchDownload.addEventListener("click", async () => {
             }
         }
 
-        // Fallback / Desktop / Videos: download a single uncompressed ZIP archive
         const resp = await fetch("/api/media/batch-download", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                items: items.map((i) => ({ media_type: i.media_type, filename: i.filename })),
+                items: downloadFiles.map((i) => ({ media_type: i.media_type, filename: i.filename })),
             }),
         });
         if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
@@ -951,7 +1184,7 @@ if (els.btnSimulateBird) {
         try {
             const ev = await apiFetch("/api/events/simulate", { method: "POST" });
             showToast(t("toast_bird_detected", { species: speciesName(ev) }));
-            await Promise.all([refreshStatus(), refreshMedia(true)]);
+            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
         } catch (err) {
             showToast(err.message, true);
         } finally {
@@ -1021,6 +1254,16 @@ els.btnRecord.addEventListener("click", async () => {
     }
 });
 
+if (els.btnMic) {
+    els.btnMic.addEventListener("click", async () => {
+        if (state.isTalking) {
+            stopTalkback(true);
+        } else {
+            await startTalkback();
+        }
+    });
+}
+
 els.btnMute.addEventListener("click", () => {
     state.userToggledMute = true;
     els.video.muted = !els.video.muted;
@@ -1079,7 +1322,6 @@ els.modalPromote.addEventListener("click", async () => {
     }
 });
 
-
 els.modalDelete.addEventListener("click", async () => {
     if (!state.selectedItem) return;
     if (!confirm(t("confirm_delete", { filename: state.selectedItem.filename }))) return;
@@ -1094,12 +1336,12 @@ els.modalDelete.addEventListener("click", async () => {
 });
 
 updateMuteButton();
+updateMicUI();
 refreshStatus();
 refreshMedia();
 setInterval(refreshStatus, 5000);
 setInterval(refreshMedia, 5000);
 setInterval(tickRecordingTimer, 1000);
-
 
 /* WEB PUSH NOTIFICATIONS */
 const btnPush = document.getElementById("btnPush");
