@@ -4,25 +4,46 @@ import base64
 import io
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import numpy as np
 import onnxruntime as ort
+from ai_edge_litert.interpreter import Interpreter
 from PIL import Image, ImageDraw, ImageFont
 
+from birdcam_web.config import settings
 from birdcam_web.species import SPECIES_CATALOG, get_species_info
 
 logger = logging.getLogger(__name__)
 
 COCO_BIRD_CLASS_ID = 14
+
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 )
+
+# Map iNaturalist scientific names to our localized SPECIES_CATALOG keys
+SCIENTIFIC_TO_CATALOG_KEY: dict[str, str] = {
+    "parus major": "great_tit",
+    "cyanistes caeruleus": "blue_tit",
+    "pyrrhula pyrrhula": "bullfinch",
+    "passer montanus": "tree_sparrow",
+    "passer domesticus": "house_sparrow",
+    "sitta europaea": "nuthatch",
+    "chloris chloris": "greenfinch",
+    "carduelis chloris": "greenfinch",
+    "garrulus glandarius": "eurasian_jay",
+    "dendrocopos major": "great_spotted_woodpecker",
+    "coccothraustes coccothraustes": "hawfinch",
+    "acanthis flammea": "redpoll",
+    "turdus merula": "blackbird",
+}
 
 
 @dataclass(slots=True)
@@ -73,6 +94,27 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float = 0.45) -> 
     return keep
 
 
+def _extract_square_crop(img: Image.Image, box: BirdBox, pad_ratio: float = 1.15) -> Image.Image:
+    """Extract a square region around the bird without distorting aspect ratio."""
+    cx = (box.x1 + box.x2) / 2.0
+    cy = (box.y1 + box.y2) / 2.0
+    side = max(box.x2 - box.x1, box.y2 - box.y1) * pad_ratio
+
+    x1 = max(0, int(cx - side / 2.0))
+    y1 = max(0, int(cy - side / 2.0))
+    x2 = min(img.width, int(cx + side / 2.0))
+    y2 = min(img.height, int(cy + side / 2.0))
+    crop = img.crop((x1, y1, x2, y2))
+
+    w, h = crop.size
+    if w == h:
+        return crop
+    m = max(w, h)
+    square = Image.new("RGB", (m, m), (114, 114, 114))
+    square.paste(crop, ((m - w) // 2, (m - h) // 2))
+    return square
+
+
 class YoloBirdDetector:
     def __init__(self, model_path: Path) -> None:
         self.model_path = model_path
@@ -105,7 +147,7 @@ class YoloBirdDetector:
         logger.info("Loaded YOLO ONNX bird detector from %s", self.model_path)
         return self._session
 
-    def detect_birds(self, jpeg_bytes: bytes, conf_threshold: float = 0.50) -> list[BirdBox]:
+    def detect_birds(self, jpeg_bytes: bytes, conf_threshold: float = 0.45) -> list[BirdBox]:
         session = self._ensure_session()
         if session is None:
             return []
@@ -164,36 +206,133 @@ class YoloBirdDetector:
         return results
 
 
-def _classify_offline_plumage(crop: Image.Image) -> tuple[str, float]:
-    """Fast local HSV plumage heuristic when no cloud Vision API key is configured."""
-    hsv = np.asarray(crop.resize((96, 96)).convert("HSV"), dtype=np.float32)
-    # Focus on central 60% of the bounding box to minimize background snow/branches
-    center = hsv[19:77, 19:77]
-    h, s, v = center[:, :, 0], center[:, :, 1], center[:, :, 2]
+class InatBirdSpeciesClassifier:
+    """Local iNaturalist MobileNetV2 TFLite neural network trained on 964 bird species."""
 
-    total = float(h.size)
-    colorful = s > 65
+    def __init__(self, model_path: Path, labels_path: Path) -> None:
+        self.model_path = model_path
+        self.labels_path = labels_path
+        self._interpreter: Interpreter | None = None
+        self._input_index: int = 0
+        self._output_index: int = 0
+        self._input_size: tuple[int, int] = (224, 224)
+        self._out_scale: float = 0.0
+        self._out_zero_point: int = 0
+        self._labels: dict[int, str] = {}
+        self._bg_indices: set[int] = set()
+        self._warned_missing = False
 
-    red_ratio = float(np.sum(colorful & ((h < 14) | (h > 238)))) / total
-    yellow_ratio = float(np.sum(colorful & (h >= 24) & (h <= 52))) / total
-    green_ratio = float(np.sum(colorful & (h > 52) & (h <= 98))) / total
-    blue_ratio = float(np.sum((s > 45) & (h >= 132) & (h <= 185))) / total
-    dark_ratio = float(np.sum(v < 58)) / total
-    warm_brown_ratio = float(np.sum((s > 40) & (h >= 10) & (h < 28) & (v >= 55) & (v <= 195))) / total
+    def _ensure_loaded(self) -> Interpreter | None:
+        if self._interpreter is not None:
+            return self._interpreter
+        if not self.model_path.is_file() or not self.labels_path.is_file():
+            if not self._warned_missing:
+                logger.warning(
+                    "iNaturalist TFLite model/labels missing: %s / %s",
+                    self.model_path,
+                    self.labels_path,
+                )
+                self._warned_missing = True
+            return None
 
-    if red_ratio > 0.11:
-        return "bullfinch", 0.89
-    if blue_ratio > 0.07 and yellow_ratio > 0.08:
-        return "blue_tit", 0.90
-    if yellow_ratio > 0.10 and dark_ratio > 0.12:
-        return "great_tit", 0.92
-    if green_ratio > 0.12:
-        return "greenfinch", 0.86
-    if blue_ratio > 0.09 and warm_brown_ratio > 0.08:
-        return "nuthatch", 0.86
-    if dark_ratio > 0.55 and yellow_ratio < 0.05:
-        return "blackbird", 0.85
-    return "tree_sparrow", 0.84
+        labels: dict[int, str] = {}
+        bg_indices: set[int] = set()
+        for line in self.labels_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(maxsplit=1)
+            if len(parts) != 2:
+                continue
+            idx = int(parts[0])
+            name = parts[1].strip()
+            labels[idx] = name
+            if name.lower() == "background":
+                bg_indices.add(idx)
+
+        self._labels = labels
+        self._bg_indices = bg_indices
+
+        interp = Interpreter(model_path=str(self.model_path), num_threads=2)
+        interp.allocate_tensors()
+        in_det = interp.get_input_details()[0]
+        out_det = interp.get_output_details()[0]
+
+        self._input_index = int(in_det["index"])
+        self._output_index = int(out_det["index"])
+        shape = in_det["shape"]
+        if len(shape) == 4:
+            self._input_size = (int(shape[2]), int(shape[1]))
+        scale, zp = out_det["quantization"]
+        self._out_scale = float(scale)
+        self._out_zero_point = int(zp)
+        self._interpreter = interp
+
+        logger.info(
+            "Loaded iNaturalist TFLite bird classifier (%d species, input=%s)",
+            len(self._labels) - len(self._bg_indices),
+            self._input_size,
+        )
+        return self._interpreter
+
+    @staticmethod
+    def _normalize_label(raw_label: str) -> str:
+        # Format in inat_bird_labels.txt: "Parus major (Great Tit)"
+        scientific = raw_label.split("(", maxsplit=1)[0].strip().lower()
+        if scientific in SCIENTIFIC_TO_CATALOG_KEY:
+            return SCIENTIFIC_TO_CATALOG_KEY[scientific]
+
+        match = re.search(r"\(([^)]+)\)", raw_label)
+        base = match.group(1).strip() if match else scientific
+        return re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_") or "unknown_bird"
+
+    def predict_top_k(self, square_crop: Image.Image, k: int = 3) -> list[tuple[str, str, float]]:
+        interp = self._ensure_loaded()
+        if interp is None:
+            return [("unknown_bird", "background", 0.5)]
+
+        resized = square_crop.convert("RGB").resize(self._input_size, Image.Resampling.BILINEAR)
+        inp = np.asarray(resized, dtype=np.uint8)[np.newaxis, ...]
+
+        interp.set_tensor(self._input_index, inp)
+        interp.invoke()
+        raw = interp.get_tensor(self._output_index)[0]
+
+        if self._out_scale > 0:
+            probs = self._out_scale * (raw.astype(np.float32) - self._out_zero_point)
+        else:
+            probs = raw.astype(np.float32) / 255.0
+        probs = np.clip(probs, 0.0, 1.0)
+
+        # Exclude background class since YOLO already localized the bird, then renormalize
+        for bg_idx in self._bg_indices:
+            if 0 <= bg_idx < probs.shape[0]:
+                probs[bg_idx] = 0.0
+
+        total = float(np.sum(probs))
+        if total > 1e-6:
+            probs = probs / total
+
+        top_ids = np.argsort(probs)[::-1][:k]
+        results: list[tuple[str, str, float]] = []
+        for idx in top_ids:
+            raw_label = self._labels.get(int(idx), f"species_{idx}")
+            catalog_key = self._normalize_label(raw_label)
+            results.append((catalog_key, raw_label, round(float(probs[int(idx)]), 4)))
+        return results
+
+
+_species_classifier: InatBirdSpeciesClassifier | None = None
+
+
+def get_species_classifier() -> InatBirdSpeciesClassifier:
+    global _species_classifier
+    if _species_classifier is None:
+        _species_classifier = InatBirdSpeciesClassifier(
+            settings.species_model_path,
+            settings.species_labels_path,
+        )
+    return _species_classifier
 
 
 def _classify_gemini_vision(crop_jpeg: bytes, api_key: str) -> tuple[str, float] | None:
@@ -232,7 +371,7 @@ def _classify_gemini_vision(crop_jpeg: bytes, api_key: str) -> tuple[str, float]
             if sp_key:
                 return sp_key, min(max(conf, 0.5), 0.99)
     except Exception as exc:
-        logger.warning("Gemini Vision fallback to local classifier: %s", exc)
+        logger.warning("Gemini Vision fallback to local TFLite classifier: %s", exc)
     return None
 
 
@@ -243,27 +382,21 @@ def classify_bird_crop(
 ) -> tuple[str, float]:
     with Image.open(io.BytesIO(jpeg_bytes)) as raw_img:
         img = raw_img.convert("RGB")
-        w, h = img.size
-        pad_w = int((box.x2 - box.x1) * 0.12)
-        pad_h = int((box.y2 - box.y1) * 0.12)
-        crop_box = (
-            max(0, box.x1 - pad_w),
-            max(0, box.y1 - pad_h),
-            min(w, box.x2 + pad_w),
-            min(h, box.y2 + pad_h),
-        )
-        crop = img.crop(crop_box)
+        square_crop = _extract_square_crop(img, box)
 
-    if gemini_api_key:
+    # 1. Primary: real local iNaturalist MobileNetV2 TFLite model (964 species)
+    top = get_species_classifier().predict_top_k(square_crop, k=1)
+    sp_key, _, sp_conf = top[0]
+
+    # 2. Optional cloud backup ONLY if API key is configured and local model is unsure
+    if gemini_api_key and sp_conf < 0.65:
         buf = io.BytesIO()
-        crop.save(buf, format="JPEG", quality=88)
+        square_crop.save(buf, format="JPEG", quality=88)
         cloud_res = _classify_gemini_vision(buf.getvalue(), gemini_api_key)
         if cloud_res is not None:
             return cloud_res
 
-    sp_key, sp_conf = _classify_offline_plumage(crop)
-    combined_conf = round((box.confidence * 0.5) + (sp_conf * 0.5), 2)
-    return sp_key, combined_conf
+    return sp_key, round(sp_conf, 2)
 
 
 def draw_detection_overlay(
@@ -292,7 +425,6 @@ def draw_detection_overlay(
     for idx, b in enumerate(boxes):
         draw.rectangle([b.x1, b.y1, b.x2, b.y2], outline=accent, width=stroke)
 
-        # Crisp HUD corner accents
         c_width = stroke + 2
         for cx, cy, dx, dy in (
             (b.x1, b.y1, 1, 1),

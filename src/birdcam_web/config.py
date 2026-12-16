@@ -35,10 +35,24 @@ class Settings(BaseSettings):
 
     @property
     def yolo_model_path(self) -> Path:
-        custom = self.data_dir / "models" / "yolo11n.onnx"
+        custom = self.data_dir / "models" / "yolo11s.onnx"
         if custom.is_file():
             return custom
-        return PACKAGE_DIR / "models" / "yolo11n.onnx"
+        return PACKAGE_DIR / "models" / "yolo11s.onnx"
+
+    @property
+    def species_model_path(self) -> Path:
+        custom = self.data_dir / "models" / "inat_bird.tflite"
+        if custom.is_file():
+            return custom
+        return PACKAGE_DIR / "models" / "inat_bird.tflite"
+
+    @property
+    def species_labels_path(self) -> Path:
+        custom = self.data_dir / "models" / "inat_bird_labels.txt"
+        if custom.is_file():
+            return custom
+        return PACKAGE_DIR / "models" / "inat_bird_labels.txt"
 
     @property
     def gallery_snapshots_dir(self) -> Path:
