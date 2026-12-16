@@ -17,7 +17,9 @@ const state = {
     ws: null,
     mediaSource: null,
     streamConnected: false,
+    userToggledMute: false,
 };
+
 
 const els = {
     video: document.getElementById("liveVideo"),
@@ -125,6 +127,35 @@ function tickRecordingTimer() {
     els.recTimer.textContent = `${mins}:${secs}`;
 }
 
+function updateMuteButton() {
+    els.btnMute.textContent = els.video.muted ? t("unmute_btn") : t("mute_btn");
+}
+
+function startPlaybackWithSmartAudio() {
+    if (!state.userToggledMute) {
+        els.video.muted = false;
+    }
+    updateMuteButton();
+
+    els.video.play().catch(() => {
+        // Browser blocked autoplay with audio — start muted and unmute on first interaction
+        els.video.muted = true;
+        updateMuteButton();
+        els.video.play().catch(() => { });
+
+        const unlockAudio = () => {
+            if (state.userToggledMute) return;
+            els.video.muted = false;
+            updateMuteButton();
+            els.video.play().catch(() => { });
+        };
+
+        document.addEventListener("click", unlockAudio, { once: true });
+        document.addEventListener("touchstart", unlockAudio, { once: true });
+    });
+}
+
+
 function connectStream() {
     disconnectStream();
 
@@ -176,7 +207,7 @@ function connectStream() {
                 if (!state.streamConnected) {
                     state.streamConnected = true;
                     els.overlay.classList.add("hidden");
-                    els.video.play().catch(() => { });
+                    startPlaybackWithSmartAudio();
                 }
             }
         };
@@ -366,8 +397,9 @@ els.btnRecord.addEventListener("click", async () => {
 });
 
 els.btnMute.addEventListener("click", () => {
+    state.userToggledMute = true;
     els.video.muted = !els.video.muted;
-    els.btnMute.textContent = els.video.muted ? t("unmute_btn") : t("mute_btn");
+    updateMuteButton();
 });
 
 els.btnFullscreen.addEventListener("click", () => {
