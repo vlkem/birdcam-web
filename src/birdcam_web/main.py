@@ -1,5 +1,7 @@
 import asyncio
 import random
+import tempfile
+import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -8,6 +10,7 @@ from typing import Annotated, Any
 
 import httpx
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     Form,
@@ -21,6 +24,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 
 from birdcam_web.auth import (
     clear_session_cookie,
@@ -46,6 +50,15 @@ templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 event_db = EventDB(settings.snapshots_dir.parent / "birdcam.db")
 
 
+class MediaRef(BaseModel):
+    media_type: MediaType
+    filename: str
+
+
+class BatchMediaRequest(BaseModel):
+    items: list[MediaRef]
+
+
 def require_auth(request: Request) -> None:
     if not is_authenticated(request):
         raise HTTPException(
@@ -59,6 +72,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings.snapshots_dir.mkdir(parents=True, exist_ok=True)
     settings.recordings_dir.mkdir(parents=True, exist_ok=True)
     event_db.init_db()
+    event_db.sync_with_disk(settings.snapshots_dir, settings.recordings_dir)
     yield
     await camera_service.shutdown()
 
@@ -132,11 +146,12 @@ async def index(request: Request) -> Response:
 
 @app.get("/api/status", dependencies=[Depends(require_auth)])
 async def api_status() -> dict[str, Any]:
-    latest = event_db.list_events(limit=1)
+    recent = event_db.list_events(limit=5)
     return {
         "camera": await camera_service.get_status(),
         "storage": get_storage_stats(),
-        "latest_event": latest[0] if latest else None,
+        "latest_event": recent[0] if recent else None,
+        "recent_events": recent,
     }
 
 
@@ -167,23 +182,15 @@ async def api_simulate_event() -> dict[str, Any]:
             detail="Simulation is available only in demo mode",
         )
 
-    snapshot_file: str | None = None
-    size_bytes = 0
-    try:
-        snap = await camera_service.take_snapshot()
-        snapshot_file = snap.filename
-        size_bytes = snap.size_bytes
-    except RuntimeError:
-        pass
-
+    snap = await camera_service.take_snapshot()
     species_key = random.choice(list(SPECIES_CATALOG.keys()))
     confidence = round(random.uniform(0.89, 0.99), 2)
     return event_db.add_event(
         source="auto",
         species_key=species_key,
         confidence=confidence,
-        snapshot_file=snapshot_file,
-        size_bytes=size_bytes,
+        snapshot_file=snap.filename,
+        size_bytes=snap.size_bytes,
     )
 
 
@@ -219,6 +226,58 @@ async def api_record_stop() -> dict[str, Any]:
     except RuntimeError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return asdict(item)
+
+
+@app.post("/api/media/batch-delete", dependencies=[Depends(require_auth)])
+async def api_batch_delete(payload: BatchMediaRequest) -> dict[str, int]:
+    deleted_count = 0
+    seen: set[tuple[str, str]] = set()
+    for item in payload.items:
+        key = (item.media_type, item.filename)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if delete_media(item.media_type, item.filename):
+                deleted_count += 1
+            event_db.unlink_media_file(item.filename)
+        except ValueError:
+            continue
+    return {"deleted": deleted_count}
+
+
+@app.post("/api/media/batch-download", dependencies=[Depends(require_auth)])
+async def api_batch_download(
+    payload: BatchMediaRequest,
+    background_tasks: BackgroundTasks,
+) -> FileResponse:
+    valid_paths: list[Path] = []
+    seen: set[Path] = set()
+    for item in payload.items:
+        try:
+            path = resolve_media_path(item.media_type, item.filename)
+        except ValueError:
+            continue
+        if path.is_file() and path not in seen:
+            seen.add(path)
+            valid_paths.append(path)
+
+    if not valid_paths:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No valid files found")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
+        tmp_path = Path(tmp.name)
+
+    with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for file_path in valid_paths:
+            zf.write(file_path, arcname=file_path.name)
+
+    background_tasks.add_task(tmp_path.unlink, missing_ok=True)
+    return FileResponse(
+        tmp_path,
+        filename="birdcam_media.zip",
+        media_type="application/zip",
+    )
 
 
 @app.get("/api/media/{media_type}/{filename}", dependencies=[Depends(require_auth)])

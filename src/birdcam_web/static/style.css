@@ -1001,3 +1001,210 @@ body {
 .nav-item.active {
     color: var(--accent, #22c55e);
 }
+
+
+/* Fixed App Shell — bottom bar stays pinned while feed scrolls */
+html,
+body.app-shell {
+    height: 100%;
+    height: 100dvh;
+    margin: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+
+.scroll-area {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+}
+
+.scroll-area .container {
+    padding-bottom: 24px;
+}
+
+.bottom-nav {
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    flex-shrink: 0;
+}
+
+/* Keep toast above bottom navigation and selection bar */
+.toast {
+    bottom: calc(84px + env(safe-area-inset-bottom)) !important;
+    z-index: 70;
+}
+
+/* Recent 5 visitors card on Live view */
+.recent-card {
+    margin-top: 14px;
+    padding: 14px 16px;
+    background: var(--surface, #1e293b);
+    border: 1px solid var(--border, #334155);
+    border-radius: 16px;
+}
+
+.recent-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.recent-header h3 {
+    margin: 0;
+    font-size: 15px;
+}
+
+.recent-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.recent-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.recent-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(51, 65, 85, 0.7);
+    cursor: pointer;
+}
+
+.recent-item-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.recent-thumb {
+    width: 46px;
+    height: 34px;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #0f172a;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.recent-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.recent-title {
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.recent-meta {
+    font-size: 12px;
+    color: var(--text-muted, #94a3b8);
+    white-space: nowrap;
+}
+
+.recent-empty {
+    font-size: 13px;
+    color: var(--text-muted, #94a3b8);
+    padding: 4px 0;
+}
+
+/* Header tools & filter reset */
+.header-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.gallery-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+/* Multi-select styling */
+.selectable-card {
+    position: relative;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+}
+
+.select-check {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: rgba(15, 23, 42, 0.78);
+    border: 2px solid #94a3b8;
+    color: #052e16;
+    font-size: 13px;
+    font-weight: 800;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 5;
+}
+
+.selection-active .select-check {
+    display: flex;
+}
+
+.selectable-card.is-selected {
+    border-color: var(--accent, #22c55e) !important;
+    box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.35);
+}
+
+.selectable-card.is-selected .select-check {
+    background: var(--accent, #22c55e);
+    border-color: var(--accent, #22c55e);
+}
+
+.selection-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: #1e293b;
+    border-top: 1px solid var(--accent, #22c55e);
+    z-index: 50;
+}
+
+.selection-count {
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.selection-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}

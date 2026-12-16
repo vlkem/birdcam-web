@@ -17,12 +17,15 @@ const state = {
     filterDate: "",
     filterSpecies: "",
     events: [],
+    recentEvents: [],
     eventDates: [],
     album: [],
     totalCatalog: 6,
     latestEventId: null,
     media: { snapshots: [], recordings: [] },
     mediaSignature: "",
+    selectionMode: false,
+    selectedMap: new Map(), // key: "media_type:filename" -> { media_type, filename, url }
     isRecording: false,
     recordingStartedAt: null,
     selectedItem: null,
@@ -57,21 +60,29 @@ const els = {
     iconUnmuted: document.getElementById("iconUnmuted"),
     btnFullscreen: document.getElementById("btnFullscreen"),
     btnReconnect: document.getElementById("btnReconnect"),
-    latestVisitorInfo: document.getElementById("latestVisitorInfo"),
-    latestVisitorText: document.getElementById("latestVisitorText"),
+    recentVisitorsList: document.getElementById("recentVisitorsList"),
+    btnAllEvents: document.getElementById("btnAllEvents"),
     btnSimulateBird: document.getElementById("btnSimulateBird"),
+    btnSelectEvents: document.getElementById("btnSelectEvents"),
     btnEventsList: document.getElementById("btnEventsList"),
     btnEventsGrid: document.getElementById("btnEventsGrid"),
     filterDate: document.getElementById("filterDate"),
     filterSpecies: document.getElementById("filterSpecies"),
+    btnResetFilters: document.getElementById("btnResetFilters"),
     eventsContainer: document.getElementById("eventsContainer"),
     albumProgress: document.getElementById("albumProgress"),
     albumGrid: document.getElementById("albumGrid"),
     tabSnapshots: document.getElementById("tabSnapshots"),
     tabRecordings: document.getElementById("tabRecordings"),
+    btnSelectGallery: document.getElementById("btnSelectGallery"),
     countSnapshots: document.getElementById("countSnapshots"),
     countRecordings: document.getElementById("countRecordings"),
     mediaGrid: document.getElementById("mediaGrid"),
+    selectionBar: document.getElementById("selectionBar"),
+    selectionCount: document.getElementById("selectionCount"),
+    btnBatchDownload: document.getElementById("btnBatchDownload"),
+    btnBatchDelete: document.getElementById("btnBatchDelete"),
+    btnSelectionCancel: document.getElementById("btnSelectionCancel"),
     modal: document.getElementById("mediaModal"),
     modalTitle: document.getElementById("modalTitle"),
     modalBody: document.getElementById("modalBody"),
@@ -138,7 +149,131 @@ async function apiFetch(url, options = {}) {
     return resp.json();
 }
 
+/* MULTI-SELECT HELPERS */
+function makeSelectKey(mediaType, filename) {
+    return `${mediaType}:${filename}`;
+}
+
+function exitSelectionMode() {
+    state.selectionMode = false;
+    state.selectedMap.clear();
+    document.body.classList.remove("selection-active");
+    els.selectionBar.classList.add("hidden");
+    document.querySelectorAll(".selectable-card.is-selected").forEach((el) => {
+        el.classList.remove("is-selected");
+        const check = el.querySelector(".select-check");
+        if (check) check.textContent = "";
+    });
+}
+
+function updateSelectionUI() {
+    const count = state.selectedMap.size;
+    document.body.classList.toggle("selection-active", state.selectionMode);
+    els.selectionBar.classList.toggle("hidden", !state.selectionMode);
+    els.selectionCount.textContent = t("selected_count", { count });
+    els.btnBatchDownload.disabled = count === 0;
+    els.btnBatchDelete.disabled = count === 0;
+}
+
+function toggleCardSelection(card, itemRef) {
+    if (!itemRef || !itemRef.filename) return;
+    if (!state.selectionMode) {
+        state.selectionMode = true;
+    }
+    const key = makeSelectKey(itemRef.media_type, itemRef.filename);
+    const check = card.querySelector(".select-check");
+    if (state.selectedMap.has(key)) {
+        state.selectedMap.delete(key);
+        card.classList.remove("is-selected");
+        if (check) check.textContent = "";
+    } else {
+        state.selectedMap.set(key, itemRef);
+        card.classList.add("is-selected");
+        if (check) check.textContent = "✓";
+    }
+    updateSelectionUI();
+}
+
+function attachSelectableBehavior(card, itemRef, onNormalClick) {
+    card.classList.add("selectable-card");
+    const check = document.createElement("div");
+    check.className = "select-check";
+
+    const key = itemRef?.filename ? makeSelectKey(itemRef.media_type, itemRef.filename) : null;
+    if (key && state.selectedMap.has(key)) {
+        card.classList.add("is-selected");
+        check.textContent = "✓";
+    }
+    card.prepend(check);
+
+    let pressTimer = null;
+    let longPressTriggered = false;
+    let startX = 0;
+    let startY = 0;
+
+    const clearTimer = () => {
+        if (pressTimer) {
+            clearTimeout(pressTimer);
+            pressTimer = null;
+        }
+    };
+
+    card.addEventListener(
+        "touchstart",
+        (e) => {
+            if (!itemRef?.filename) return;
+            longPressTriggered = false;
+            const touch = e.touches[0];
+            startX = touch.clientX;
+            startY = touch.clientY;
+            pressTimer = setTimeout(() => {
+                longPressTriggered = true;
+                navigator.vibrate?.(25);
+                toggleCardSelection(card, itemRef);
+            }, 430);
+        },
+        { passive: true }
+    );
+
+    card.addEventListener(
+        "touchmove",
+        (e) => {
+            if (!pressTimer) return;
+            const touch = e.touches[0];
+            if (Math.abs(touch.clientX - startX) > 10 || Math.abs(touch.clientY - startY) > 10) {
+                clearTimer();
+            }
+        },
+        { passive: true }
+    );
+
+    card.addEventListener("touchend", clearTimer);
+    card.addEventListener("touchcancel", clearTimer);
+
+    card.addEventListener("contextmenu", (e) => {
+        if (!itemRef?.filename) return;
+        e.preventDefault();
+        if (!longPressTriggered) {
+            toggleCardSelection(card, itemRef);
+        }
+    });
+
+    card.addEventListener("click", (e) => {
+        if (longPressTriggered) {
+            longPressTriggered = false;
+            e.preventDefault();
+            return;
+        }
+        if (state.selectionMode) {
+            toggleCardSelection(card, itemRef);
+            return;
+        }
+        onNormalClick();
+    });
+}
+
 function switchView(viewName) {
+    exitSelectionMode();
     state.currentView = viewName;
     for (const [name, section] of Object.entries(els.views)) {
         section.classList.toggle("hidden", name !== viewName);
@@ -149,7 +284,7 @@ function switchView(viewName) {
 
     if (viewName === "events") refreshEvents();
     if (viewName === "album") refreshAlbum();
-    if (viewName === "gallery") refreshMedia();
+    if (viewName === "gallery") refreshMedia(true);
 }
 
 els.navItems.forEach((btn) => {
@@ -283,10 +418,52 @@ function disconnectStream() {
     els.video.load();
 }
 
+function renderRecentVisitors(recent) {
+    els.recentVisitorsList.innerHTML = "";
+    if (!recent || recent.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "recent-empty";
+        empty.textContent = t("no_visitors_yet");
+        els.recentVisitorsList.appendChild(empty);
+        return;
+    }
+
+    for (const ev of recent) {
+        const row = document.createElement("div");
+        row.className = "recent-item";
+        const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
+
+        row.innerHTML = `
+            <div class="recent-item-left">
+                <div class="recent-thumb">
+                    ${ev.snapshot_url ? `<img src="${ev.snapshot_url}" alt="${speciesName(ev)}" loading="lazy">` : "🐦"}
+                </div>
+                <span class="recent-title">${speciesName(ev)}</span>
+                ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+            </div>
+            <span class="recent-meta">${formatDate(ev.created_at)}</span>
+        `;
+
+        row.addEventListener("click", () => {
+            const mediaUrl = ev.video_url || ev.snapshot_url;
+            const mediaFile = ev.video_file || ev.snapshot_file;
+            if (!mediaUrl || !mediaFile) return;
+            openModal({
+                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
+                filename: mediaFile,
+                url: mediaUrl,
+                media_type: ev.video_file ? "recordings" : "snapshots",
+            });
+        });
+
+        els.recentVisitorsList.appendChild(row);
+    }
+}
+
 async function refreshStatus() {
     try {
         const data = await apiFetch("/api/status");
-        const { camera, storage, latest_event: latest } = data;
+        const { camera, storage, recent_events: recent = [] } = data;
 
         els.statusPill.classList.remove("online", "sleeping");
         if (camera.go2rtc_online) {
@@ -312,15 +489,13 @@ async function refreshStatus() {
         els.storageText.textContent = `${storage.used_mb} ${t("mb")} / ${storage.max_gb} ${t("gb")}`;
         els.storageFill.style.width = `${storage.used_percent}%`;
 
-        if (latest) {
-            els.latestVisitorText.textContent = `${speciesName(latest)} · ${formatDate(latest.created_at)}`;
-            if (state.latestEventId !== latest.id) {
-                state.latestEventId = latest.id;
-                if (state.currentView === "events") refreshEvents();
-                if (state.currentView === "album") refreshAlbum();
-            }
-        } else {
-            els.latestVisitorText.textContent = t("no_visitors_yet");
+        const sig = JSON.stringify(recent.map((r) => r.id));
+        if (sig !== state.latestEventId) {
+            state.latestEventId = sig;
+            state.recentEvents = recent;
+            renderRecentVisitors(recent);
+            if (state.currentView === "events") refreshEvents();
+            if (state.currentView === "album") refreshAlbum();
         }
 
         state.isRecording = camera.is_recording;
@@ -332,6 +507,11 @@ async function refreshStatus() {
 }
 
 /* EVENTS */
+function updateResetFilterButton() {
+    const hasFilter = Boolean(state.filterDate || state.filterSpecies);
+    els.btnResetFilters.classList.toggle("hidden", !hasFilter);
+}
+
 function populateDateFilter(dates) {
     const todayIso = new Date().toISOString().slice(0, 10);
     const current = state.filterDate;
@@ -343,6 +523,7 @@ function populateDateFilter(dates) {
         els.filterDate.appendChild(opt);
     }
     els.filterDate.value = dates.includes(current) ? current : "";
+    state.filterDate = els.filterDate.value;
 }
 
 function populateSpeciesFilter(albumItems) {
@@ -355,9 +536,11 @@ function populateSpeciesFilter(albumItems) {
         els.filterSpecies.appendChild(opt);
     }
     els.filterSpecies.value = albumItems.some((s) => s.species_key === current) ? current : "";
+    state.filterSpecies = els.filterSpecies.value;
 }
 
 function renderEvents() {
+    updateResetFilterButton();
     els.eventsContainer.className = state.eventsLayout === "grid" ? "events-grid" : "events-list";
     els.btnEventsList.classList.toggle("active", state.eventsLayout === "list");
     els.btnEventsGrid.classList.toggle("active", state.eventsLayout === "grid");
@@ -374,17 +557,11 @@ function renderEvents() {
     for (const ev of state.events) {
         const card = document.createElement("div");
         card.className = "event-card";
-        card.addEventListener("click", () => {
-            const mediaUrl = ev.video_url || ev.snapshot_url;
-            const mediaFile = ev.video_file || ev.snapshot_file;
-            if (!mediaUrl || !mediaFile) return;
-            openModal({
-                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
-                filename: mediaFile,
-                url: mediaUrl,
-                media_type: ev.video_file ? "recordings" : "snapshots",
-            });
-        });
+
+        const mediaUrl = ev.video_url || ev.snapshot_url;
+        const mediaFile = ev.video_file || ev.snapshot_file;
+        const mediaType = ev.video_file ? "recordings" : "snapshots";
+        const itemRef = mediaFile ? { media_type: mediaType, filename: mediaFile, url: mediaUrl } : null;
 
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
         const info = document.createElement("div");
@@ -410,6 +587,16 @@ function renderEvents() {
         }
 
         card.append(info, thumb);
+        attachSelectableBehavior(card, itemRef, () => {
+            if (!mediaUrl || !mediaFile) return;
+            openModal({
+                title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
+                filename: mediaFile,
+                url: mediaUrl,
+                media_type: mediaType,
+            });
+        });
+
         els.eventsContainer.appendChild(card);
     }
 }
@@ -520,7 +707,6 @@ function renderGallery() {
     for (const item of items) {
         const card = document.createElement("div");
         card.className = "media-card";
-        card.addEventListener("click", () => openModal(item));
 
         const thumb = document.createElement("div");
         thumb.className = "media-thumb";
@@ -549,6 +735,11 @@ function renderGallery() {
         `;
 
         card.append(thumb, meta);
+        attachSelectableBehavior(
+            card,
+            { media_type: item.media_type, filename: item.filename, url: item.url },
+            () => openModal(item)
+        );
         els.mediaGrid.appendChild(card);
     }
 }
@@ -598,8 +789,110 @@ function closeModal() {
     state.selectedItem = null;
 }
 
+/* BATCH ACTIONS */
+function toggleSelectionModeBtn() {
+    if (state.selectionMode) {
+        exitSelectionMode();
+    } else {
+        state.selectionMode = true;
+        updateSelectionUI();
+    }
+}
+
+els.btnSelectEvents.addEventListener("click", toggleSelectionModeBtn);
+els.btnSelectGallery.addEventListener("click", toggleSelectionModeBtn);
+els.btnSelectionCancel.addEventListener("click", exitSelectionMode);
+
+els.btnBatchDelete.addEventListener("click", async () => {
+    const items = Array.from(state.selectedMap.values());
+    if (items.length === 0) return;
+    if (!confirm(t("confirm_batch_delete", { count: items.length }))) return;
+
+    els.btnBatchDelete.disabled = true;
+    try {
+        const res = await apiFetch("/api/media/batch-delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                items: items.map((i) => ({ media_type: i.media_type, filename: i.filename })),
+            }),
+        });
+        exitSelectionMode();
+        showToast(t("toast_batch_deleted", { count: res.deleted }));
+        await Promise.all([refreshStatus(), refreshMedia(true), refreshEvents(), refreshAlbum()]);
+    } catch (err) {
+        showToast(err.message, true);
+    } finally {
+        els.btnBatchDelete.disabled = false;
+    }
+});
+
+els.btnBatchDownload.addEventListener("click", async () => {
+    const items = Array.from(state.selectedMap.values());
+    if (items.length === 0) return;
+
+    if (items.length === 1) {
+        const link = document.createElement("a");
+        link.href = `${items[0].url}?download=true`;
+        link.download = items[0].filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        exitSelectionMode();
+        return;
+    }
+
+    els.btnBatchDownload.disabled = true;
+    try {
+        // On mobile browsers supporting file share, allow saving multiple snapshots directly to Photos
+        const allPhotos = items.length <= 10 && items.every((i) => i.media_type === "snapshots");
+        if (allPhotos && navigator.canShare) {
+            try {
+                const files = await Promise.all(
+                    items.map(async (i) => {
+                        const r = await fetch(i.url);
+                        const blob = await r.blob();
+                        return new File([blob], i.filename, { type: blob.type || "image/jpeg" });
+                    })
+                );
+                if (navigator.canShare({ files })) {
+                    await navigator.share({ files });
+                    exitSelectionMode();
+                    return;
+                }
+            } catch (shareErr) {
+                if (shareErr.name === "AbortError") return;
+            }
+        }
+
+        // Fallback / Desktop / Videos: download a single uncompressed ZIP archive
+        const resp = await fetch("/api/media/batch-download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                items: items.map((i) => ({ media_type: i.media_type, filename: i.filename })),
+            }),
+        });
+        if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "birdcam_media.zip";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        exitSelectionMode();
+    } catch (err) {
+        showToast(err.message, true);
+    } finally {
+        els.btnBatchDownload.disabled = false;
+    }
+});
+
 /* EVENT LISTENERS */
-els.latestVisitorInfo.addEventListener("click", () => switchView("events"));
+els.btnAllEvents.addEventListener("click", () => switchView("events"));
 
 if (els.btnSimulateBird) {
     els.btnSimulateBird.addEventListener("click", async () => {
@@ -633,6 +926,14 @@ els.filterDate.addEventListener("change", () => {
 
 els.filterSpecies.addEventListener("change", () => {
     state.filterSpecies = els.filterSpecies.value;
+    refreshEvents();
+});
+
+els.btnResetFilters.addEventListener("click", () => {
+    state.filterDate = "";
+    state.filterSpecies = "";
+    els.filterDate.value = "";
+    els.filterSpecies.value = "";
     refreshEvents();
 });
 
@@ -689,11 +990,13 @@ els.btnReconnect.addEventListener("click", () => {
 });
 
 els.tabSnapshots.addEventListener("click", () => {
+    exitSelectionMode();
     state.activeTab = "snapshots";
     renderGallery();
 });
 
 els.tabRecordings.addEventListener("click", () => {
+    exitSelectionMode();
     state.activeTab = "recordings";
     renderGallery();
 });

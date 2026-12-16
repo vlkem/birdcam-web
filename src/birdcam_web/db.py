@@ -200,6 +200,22 @@ class EventDB:
                 "UPDATE events SET video_file = NULL WHERE video_file = ?",
                 (filename,),
             )
+            conn.execute("DELETE FROM events WHERE snapshot_file IS NULL AND video_file IS NULL")
+
+    def sync_with_disk(self, snapshots_dir: Path, recordings_dir: Path) -> None:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, snapshot_file, video_file FROM events").fetchall()
+            for row in rows:
+                snap = row["snapshot_file"]
+                vid = row["video_file"]
+                new_snap = snap if (snap and (snapshots_dir / snap).is_file()) else None
+                new_vid = vid if (vid and (recordings_dir / vid).is_file()) else None
+                if new_snap != snap or new_vid != vid:
+                    conn.execute(
+                        "UPDATE events SET snapshot_file = ?, video_file = ? WHERE id = ?",
+                        (new_snap, new_vid, row["id"]),
+                    )
+            conn.execute("DELETE FROM events WHERE snapshot_file IS NULL AND video_file IS NULL")
 
     @staticmethod
     def _format_event_row(row: sqlite3.Row) -> dict[str, Any]:
