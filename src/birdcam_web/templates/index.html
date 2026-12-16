@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Birdcam Live</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 24px;
+            background: #0f172a;
+            color: #f8fafc;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            max-width: 960px;
+            margin: 0 auto 24px;
+        }
+
+        .box {
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 24px;
+            background: #1e293b;
+            border-radius: 16px;
+        }
+
+        button {
+            padding: 8px 16px;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            background: transparent;
+            color: #cbd5e1;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #334155;
+        }
+    </style>
+</head>
+
+<body>
+    <header>
+        <h1>Birdcam</h1>
+        <form method="post" action="/logout">
+            <button type="submit">Sign Out</button>
+        </form>
+    </header>
+    <div class="box">
+        <p><strong>Mode:</strong> {{ camera_mode }}</p>
+        <p><strong>Storage quota:</strong> {{ max_storage_gb }} GB</p>
+        <p>Video player, snapshots, and recordings will be added in the next steps.</p>
+    </div>
+</body>
+
+</html>
