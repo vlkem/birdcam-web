@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     go2rtc_url: str = "http://127.0.0.1:1984"
     data_dir: Path = Path("data")
     max_storage_gb: float = 10.0
+    default_lang: Literal["en", "ru"] = "en"
 
     @property
     def snapshots_dir(self) -> Path:

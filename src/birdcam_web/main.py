@@ -4,6 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +18,7 @@ from birdcam_web.auth import (
 )
 from birdcam_web.camera import camera_service
 from birdcam_web.config import settings
+from birdcam_web.i18n import get_lang, get_translations
 from birdcam_web.storage import (
     MediaType,
     delete_media,
@@ -58,7 +60,9 @@ async def health() -> dict[str, str]:
 async def login_page(request: Request) -> Response:
     if is_authenticated(request):
         return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
-    return templates.TemplateResponse(request, "login.html", {"error": None})
+    lang = get_lang(request)
+    t = get_translations(lang)
+    return templates.TemplateResponse(request, "login.html", {"error": None, "lang": lang, "t": t})
 
 
 @app.post("/login")
@@ -66,11 +70,13 @@ async def login_submit(
     request: Request,
     password: Annotated[str, Form()],
 ) -> Response:
+    lang = get_lang(request)
+    t = get_translations(lang)
     if not verify_password(password):
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"error": "Invalid password. Please try again."},
+            {"error": t["invalid_password"], "lang": lang, "t": t},
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     response = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
@@ -89,12 +95,16 @@ async def logout() -> RedirectResponse:
 async def index(request: Request) -> Response:
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=status.HTTP_303_SEE_OTHER)
+    lang = get_lang(request)
+    t = get_translations(lang)
     return templates.TemplateResponse(
         request,
         "index.html",
         {
             "camera_mode": settings.camera_mode,
             "max_storage_gb": settings.max_storage_gb,
+            "lang": lang,
+            "t": t,
         },
     )
 
@@ -170,3 +180,27 @@ async def api_delete_media_file(media_type: MediaType, filename: str) -> dict[st
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
     return {"status": "deleted", "filename": filename}
+
+
+@app.post("/api/webrtc", dependencies=[Depends(require_auth)])
+async def api_webrtc(request: Request) -> Response:
+    sdp_offer = await request.body()
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"{settings.go2rtc_url}/api/webrtc",
+                params={"src": "birdcam"},
+                content=sdp_offer,
+                headers={"Content-Type": "application/sdp"},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Stream engine is offline",
+        ) from exc
+
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        media_type="application/sdp",
+    )

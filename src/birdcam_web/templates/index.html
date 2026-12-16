@@ -1,62 +1,116 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ lang }}">
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f172a">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="manifest" href="/static/manifest.json">
+    <link rel="stylesheet" href="/static/style.css">
     <title>Birdcam Live</title>
-    <style>
-        body {
-            margin: 0;
-            padding: 24px;
-            background: #0f172a;
-            color: #f8fafc;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        }
-
-        header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            max-width: 960px;
-            margin: 0 auto 24px;
-        }
-
-        .box {
-            max-width: 960px;
-            margin: 0 auto;
-            padding: 24px;
-            background: #1e293b;
-            border-radius: 16px;
-        }
-
-        button {
-            padding: 8px 16px;
-            border: 1px solid #334155;
-            border-radius: 8px;
-            background: transparent;
-            color: #cbd5e1;
-            cursor: pointer;
-        }
-
-        button:hover {
-            background: #334155;
-        }
-    </style>
 </head>
 
 <body>
-    <header>
-        <h1>Birdcam</h1>
-        <form method="post" action="/logout">
-            <button type="submit">Sign Out</button>
-        </form>
-    </header>
-    <div class="box">
-        <p><strong>Mode:</strong> {{ camera_mode }}</p>
-        <p><strong>Storage quota:</strong> {{ max_storage_gb }} GB</p>
-        <p>Video player, snapshots, and recordings will be added in the next steps.</p>
+    <div class="container">
+        <header class="topbar">
+            <div class="brand">
+                <h1>Birdcam</h1>
+                <span id="statusPill" class="status-pill">
+                    <span class="dot"></span>
+                    <span id="statusText">{{ t.connecting }}</span>
+                </span>
+            </div>
+
+            <div class="topbar-right">
+                <div class="storage-widget">
+                    <div class="storage-label">
+                        <span>{{ t.storage }}</span>
+                        <span id="storageText">0 {{ t.mb }} / {{ max_storage_gb }} {{ t.gb }}</span>
+                    </div>
+                    <div class="storage-bar">
+                        <div id="storageFill" class="storage-fill"></div>
+                    </div>
+                </div>
+
+                <div class="lang-switch" role="group" aria-label="Language">
+                    <button type="button" class="lang-btn {% if lang == 'ru' %}active{% endif %}"
+                        data-lang="ru">RU</button>
+                    <button type="button" class="lang-btn {% if lang == 'en' %}active{% endif %}"
+                        data-lang="en">EN</button>
+                </div>
+
+                <form method="post" action="/logout">
+                    <button type="submit" class="btn btn-ghost">{{ t.sign_out_btn }}</button>
+                </form>
+            </div>
+        </header>
+
+        <section class="player-card">
+            <div class="video-wrapper">
+                <div id="recBadge" class="rec-badge hidden">
+                    <span class="rec-dot"></span>
+                    <span>REC</span>
+                    <span id="recTimer">00:00</span>
+                </div>
+
+                <video id="liveVideo" autoplay playsinline muted></video>
+
+                <div id="videoOverlay" class="video-overlay">
+                    <h2 id="overlayTitle">{{ t.loading_stream_title }}</h2>
+                    <p id="overlayText">{{ t.loading_stream_text }}</p>
+                </div>
+            </div>
+
+            <div class="controls-bar">
+                <div class="controls-group">
+                    <button id="btnSnapshot" type="button" class="btn">{{ t.snapshot_btn }}</button>
+                    <button id="btnRecord" type="button" class="btn btn-primary">{{ t.record_btn }}</button>
+                </div>
+
+                <div class="controls-group">
+                    <button id="btnMute" type="button" class="btn">{{ t.unmute_btn }}</button>
+                    <button id="btnFullscreen" type="button" class="btn">{{ t.fullscreen_btn }}</button>
+                    <button id="btnReconnect" type="button" class="btn">{{ t.reconnect_btn }}</button>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <div class="gallery-header">
+                <div class="tabs">
+                    <button id="tabSnapshots" type="button" class="tab-btn active">
+                        {{ t.tab_snapshots }} <span id="countSnapshots" class="tab-count">0</span>
+                    </button>
+                    <button id="tabRecordings" type="button" class="tab-btn">
+                        {{ t.tab_recordings }} <span id="countRecordings" class="tab-count">0</span>
+                    </button>
+                </div>
+            </div>
+
+            <div id="mediaGrid" class="media-grid"></div>
+        </section>
     </div>
+
+    <div id="mediaModal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <span id="modalTitle" class="modal-title"></span>
+                <button id="modalClose" type="button" class="btn btn-ghost">{{ t.close_btn }}</button>
+            </div>
+            <div class="modal-body" id="modalBody"></div>
+            <div class="modal-footer">
+                <a id="modalDownload" class="btn btn-primary" download>{{ t.download_btn }}</a>
+                <button id="modalDelete" type="button" class="btn btn-danger">{{ t.delete_btn }}</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script id="i18nData" type="application/json">{{ t | tojson }}</script>
+    <script src="/static/app.js"></script>
 </body>
 
 </html>

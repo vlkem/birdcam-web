@@ -1,0 +1,9 @@
+{
+    "name": "Birdcam Live",
+    "short_name": "Birdcam",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0f172a",
+    "theme_color": "#0f172a",
+    "orientation": "any"
+}
