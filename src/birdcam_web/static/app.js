@@ -14,7 +14,8 @@ const state = {
     isRecording: false,
     recordingStartedAt: null,
     selectedItem: null,
-    pc: null,
+    ws: null,
+    mediaSource: null,
     streamConnected: false,
 };
 
@@ -124,70 +125,82 @@ function tickRecordingTimer() {
     els.recTimer.textContent = `${mins}:${secs}`;
 }
 
-async function connectWebRTC() {
-    disconnectWebRTC();
+function connectStream() {
+    disconnectStream();
 
-    const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
-    state.pc = pc;
-
-    pc.addTransceiver("video", { direction: "recvonly" });
-    pc.addTransceiver("audio", { direction: "recvonly" });
-
-    pc.ontrack = (event) => {
-        if (els.video.srcObject !== event.streams[0]) {
-            els.video.srcObject = event.streams[0];
-        }
-        state.streamConnected = true;
-        els.overlay.classList.add("hidden");
-    };
-
-    pc.onconnectionstatechange = () => {
-        if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
-            state.streamConnected = false;
-        }
-    };
-
-    try {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        await new Promise((resolve) => {
-            if (pc.iceGatheringState === "complete") return resolve();
-            const timeout = setTimeout(resolve, 1500);
-            pc.onicegatheringstatechange = () => {
-                if (pc.iceGatheringState === "complete") {
-                    clearTimeout(timeout);
-                    resolve();
-                }
-            };
-        });
-
-        const resp = await fetch("/api/webrtc", {
-            method: "POST",
-            headers: { "Content-Type": "application/sdp" },
-            body: pc.localDescription.sdp,
-        });
-
-        if (!resp.ok) {
-            throw new Error("Stream offline");
-        }
-
-        const answerSdp = await resp.text();
-        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-    } catch {
-        disconnectWebRTC();
+    if (!("MediaSource" in window)) {
+        return;
     }
+
+    const ms = new MediaSource();
+    state.mediaSource = ms;
+    els.video.src = URL.createObjectURL(ms);
+
+    ms.addEventListener("sourceopen", () => {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+        ws.binaryType = "arraybuffer";
+        state.ws = ws;
+
+        let sourceBuffer = null;
+        const queue = [];
+
+        function appendNext() {
+            if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return;
+            try {
+                sourceBuffer.appendBuffer(queue.shift());
+            } catch {
+                // ignore quota/state errors during reconnect
+            }
+        }
+
+        ws.onopen = () => {
+            ws.send(JSON.stringify({ type: "mse" }));
+        };
+
+        ws.onmessage = (event) => {
+            if (typeof event.data === "string") {
+                const msg = JSON.parse(event.data);
+                if (msg.type === "mse" && !sourceBuffer && ms.readyState === "open") {
+                    try {
+                        sourceBuffer = ms.addSourceBuffer(msg.value);
+                        sourceBuffer.mode = "segments";
+                        sourceBuffer.addEventListener("updateend", appendNext);
+                    } catch {
+                        disconnectStream();
+                    }
+                }
+            } else if (event.data instanceof ArrayBuffer) {
+                queue.push(event.data);
+                appendNext();
+                if (!state.streamConnected) {
+                    state.streamConnected = true;
+                    els.overlay.classList.add("hidden");
+                    els.video.play().catch(() => { });
+                }
+            }
+        };
+
+        ws.onclose = () => {
+            state.streamConnected = false;
+            state.ws = null;
+        };
+
+        ws.onerror = () => {
+            disconnectStream();
+        };
+    });
 }
 
-function disconnectWebRTC() {
-    if (state.pc) {
-        state.pc.close();
-        state.pc = null;
+function disconnectStream() {
+    if (state.ws) {
+        state.ws.close();
+        state.ws = null;
     }
+    state.mediaSource = null;
     state.streamConnected = false;
-    els.video.srcObject = null;
+    els.video.removeAttribute("src");
+    els.video.load();
 }
 
 async function refreshStatus() {
@@ -199,8 +212,8 @@ async function refreshStatus() {
         if (camera.go2rtc_online) {
             els.statusPill.classList.add("online");
             els.statusText.textContent = camera.mode === "demo" ? t("status_demo_live") : t("status_online");
-            if (!state.streamConnected && !state.pc) {
-                connectWebRTC();
+            if (!state.streamConnected && !state.ws) {
+                connectStream();
             }
         } else if (camera.mode === "demo") {
             els.statusPill.classList.add("online");
@@ -367,7 +380,7 @@ els.btnFullscreen.addEventListener("click", () => {
 
 els.btnReconnect.addEventListener("click", () => {
     showToast(t("toast_reconnecting"));
-    connectWebRTC();
+    connectStream();
 });
 
 els.tabSnapshots.addEventListener("click", () => {
