@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,20 @@ class EventDB:
                     video_file TEXT,
                     size_bytes INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS idx_events_date
+                    ON events(event_date DESC, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_events_species
+                    ON events(species_key);
+
+                CREATE TABLE IF NOT EXISTS bird_album (
+                    species_key TEXT PRIMARY KEY,
+                    visits_count INTEGER NOT NULL DEFAULT 0,
+                    best_confidence REAL NOT NULL DEFAULT 0,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    cover_file TEXT
+                );
+
                 CREATE TABLE IF NOT EXISTS push_subscriptions (
                     endpoint TEXT PRIMARY KEY,
                     p256dh TEXT NOT NULL,
@@ -44,12 +59,38 @@ class EventDB:
                     lang TEXT NOT NULL DEFAULT 'ru',
                     created_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_events_date
-                    ON events(event_date DESC, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_events_species
-                    ON events(species_key);
                 """
             )
+            # Backfill bird_album from existing events if empty
+            album_count = conn.execute("SELECT COUNT(*) FROM bird_album").fetchone()[0]
+            if album_count == 0:
+                conn.execute(
+                    """
+                    INSERT INTO bird_album (
+                        species_key, visits_count, best_confidence, first_seen, last_seen
+                    )
+                    SELECT
+                        species_key,
+                        COUNT(*),
+                        MAX(COALESCE(confidence, 0)),
+                        MIN(created_at),
+                        MAX(created_at)
+                    FROM events
+                    WHERE species_key IS NOT NULL
+                    GROUP BY species_key
+                    """
+                )
+
+    def known_media_filenames(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT snapshot_file, video_file FROM events").fetchall()
+        names: set[str] = set()
+        for r in rows:
+            if r["snapshot_file"]:
+                names.add(str(r["snapshot_file"]))
+            if r["video_file"]:
+                names.add(str(r["video_file"]))
+        return names
 
     def add_event(
         self,
@@ -60,11 +101,14 @@ class EventDB:
         snapshot_file: str | None = None,
         video_file: str | None = None,
         size_bytes: int = 0,
+        album_dir: Path | None = None,
+        clean_frame_bytes: bytes | None = None,
         created_at: datetime | None = None,
     ) -> dict[str, Any]:
         now = created_at or datetime.now().astimezone()
         iso_ts = now.isoformat(timespec="seconds")
         event_date = now.strftime("%Y-%m-%d")
+        conf_val = float(confidence or 0.0)
 
         species_ru: str | None = None
         species_en: str | None = None
@@ -97,12 +141,94 @@ class EventDB:
                 ),
             )
             event_id = cursor.lastrowid
+
+            if species_key:
+                existing = conn.execute(
+                    "SELECT best_confidence, cover_file FROM bird_album WHERE species_key = ?",
+                    (species_key,),
+                ).fetchone()
+
+                cover_filename = f"{species_key}.jpg"
+                should_update_cover = False
+
+                if album_dir is not None and clean_frame_bytes is not None:
+                    album_dir.mkdir(parents=True, exist_ok=True)
+                    cover_path = album_dir / cover_filename
+                    if (
+                        existing is None
+                        or not cover_path.is_file()
+                        or conf_val >= float(existing["best_confidence"] or 0.0)
+                    ):
+                        cover_path.write_bytes(clean_frame_bytes)
+                        should_update_cover = True
+
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO bird_album (
+                            species_key, visits_count, best_confidence,
+                            first_seen, last_seen, cover_file
+                        )
+                        VALUES (?, 1, ?, ?, ?, ?)
+                        """,
+                        (
+                            species_key,
+                            conf_val,
+                            iso_ts,
+                            iso_ts,
+                            cover_filename if should_update_cover else None,
+                        ),
+                    )
+                else:
+                    new_best = max(float(existing["best_confidence"] or 0.0), conf_val)
+                    new_cover = cover_filename if should_update_cover else existing["cover_file"]
+                    conn.execute(
+                        """
+                        UPDATE bird_album
+                        SET visits_count = visits_count + 1,
+                            best_confidence = ?,
+                            last_seen = ?,
+                            cover_file = ?
+                        WHERE species_key = ?
+                        """,
+                        (new_best, iso_ts, new_cover, species_key),
+                    )
+
             row = conn.execute(
                 "SELECT * FROM events WHERE id = ?",
                 (event_id,),
             ).fetchone()
 
         return self._format_event_row(row)
+
+    def update_event_media(
+        self,
+        event_id: int,
+        *,
+        confidence: float | None = None,
+        snapshot_file: str | None = None,
+        video_file: str | None = None,
+        added_bytes: int = 0,
+    ) -> None:
+        with self._connect() as conn:
+            if confidence is not None and snapshot_file is not None:
+                conn.execute(
+                    """
+                    UPDATE events
+                    SET confidence = ?, snapshot_file = ?, size_bytes = size_bytes + ?
+                    WHERE id = ?
+                    """,
+                    (confidence, snapshot_file, added_bytes, event_id),
+                )
+            if video_file is not None:
+                conn.execute(
+                    """
+                    UPDATE events
+                    SET video_file = ?, size_bytes = size_bytes + ?
+                    WHERE id = ?
+                    """,
+                    (video_file, added_bytes, event_id),
+                )
 
     def list_events(
         self,
@@ -153,33 +279,20 @@ class EventDB:
         return [str(r["event_date"]) for r in rows]
 
     def get_bird_album(self) -> list[dict[str, Any]]:
-        query = """
-            SELECT
-                e.species_key,
-                COUNT(*) AS visits_count,
-                MIN(e.created_at) AS first_seen,
-                MAX(e.created_at) AS last_seen,
-                (
-                    SELECT e2.snapshot_file
-                    FROM events e2
-                    WHERE e2.species_key = e.species_key
-                      AND e2.snapshot_file IS NOT NULL
-                    ORDER BY COALESCE(e2.confidence, 0) DESC, e2.created_at DESC
-                    LIMIT 1
-                ) AS cover_snapshot
-            FROM events e
-            WHERE e.species_key IS NOT NULL
-            GROUP BY e.species_key
-            ORDER BY visits_count DESC, last_seen DESC
-        """
         with self._connect() as conn:
-            rows = conn.execute(query).fetchall()
+            rows = conn.execute(
+                """
+                SELECT * FROM bird_album
+                WHERE visits_count > 0
+                ORDER BY visits_count DESC, last_seen DESC
+                """
+            ).fetchall()
 
         album: list[dict[str, Any]] = []
         for r in rows:
             key = str(r["species_key"])
             info = get_species_info(key)
-            cover = r["cover_snapshot"]
+            cover = r["cover_file"]
             album.append(
                 {
                     "species_key": key,
@@ -192,13 +305,28 @@ class EventDB:
                     "visits_count": int(r["visits_count"]),
                     "first_seen": r["first_seen"],
                     "last_seen": r["last_seen"],
-                    "cover_url": f"/api/media/snapshots/{cover}" if cover else None,
+                    "cover_url": f"/api/media/album/{cover}" if cover else None,
                 }
             )
         return album
 
-    def unlink_media_file(self, filename: str) -> None:
+    def unlink_media_file(
+        self,
+        filename: str,
+        *,
+        manual_delete: bool = True,
+        album_dir: Path | None = None,
+    ) -> None:
         with self._connect() as conn:
+            affected = conn.execute(
+                """
+                SELECT id, species_key, snapshot_file, video_file
+                FROM events
+                WHERE snapshot_file = ? OR video_file = ?
+                """,
+                (filename, filename),
+            ).fetchall()
+
             conn.execute(
                 "UPDATE events SET snapshot_file = NULL WHERE snapshot_file = ?",
                 (filename,),
@@ -207,16 +335,65 @@ class EventDB:
                 "UPDATE events SET video_file = NULL WHERE video_file = ?",
                 (filename,),
             )
-            conn.execute("DELETE FROM events WHERE snapshot_file IS NULL AND video_file IS NULL")
 
-    def sync_with_disk(self, snapshots_dir: Path, recordings_dir: Path) -> None:
+            for row in affected:
+                rem = conn.execute(
+                    "SELECT snapshot_file, video_file FROM events WHERE id = ?",
+                    (row["id"],),
+                ).fetchone()
+                if rem and rem["snapshot_file"] is None and rem["video_file"] is None:
+                    conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+                    if manual_delete and row["species_key"]:
+                        sp_key = str(row["species_key"])
+                        conn.execute(
+                            """
+                            UPDATE bird_album
+                            SET visits_count = MAX(0, visits_count - 1)
+                            WHERE species_key = ?
+                            """,
+                            (sp_key,),
+                        )
+                        cur = conn.execute(
+                            "SELECT visits_count, cover_file FROM bird_album WHERE species_key = ?",
+                            (sp_key,),
+                        ).fetchone()
+                        if cur and int(cur["visits_count"]) <= 0:
+                            if album_dir and cur["cover_file"]:
+                                (album_dir / str(cur["cover_file"])).unlink(missing_ok=True)
+                            conn.execute(
+                                "DELETE FROM bird_album WHERE species_key = ?",
+                                (sp_key,),
+                            )
+
+    def sync_with_disk(
+        self,
+        events_snapshots_dir: Path,
+        events_recordings_dir: Path,
+        album_dir: Path,
+    ) -> None:
+        album_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, snapshot_file, video_file FROM events").fetchall()
+            rows = conn.execute(
+                "SELECT id, species_key, snapshot_file, video_file FROM events ORDER BY confidence DESC"
+            ).fetchall()
             for row in rows:
                 snap = row["snapshot_file"]
                 vid = row["video_file"]
-                new_snap = snap if (snap and (snapshots_dir / snap).is_file()) else None
-                new_vid = vid if (vid and (recordings_dir / vid).is_file()) else None
+                snap_path = events_snapshots_dir / snap if snap else None
+                new_snap = snap if (snap_path and snap_path.is_file()) else None
+                new_vid = vid if (vid and (events_recordings_dir / vid).is_file()) else None
+
+                # Ensure album cover exists if we have a valid event snapshot
+                if new_snap and snap_path and row["species_key"]:
+                    cover_name = f"{row['species_key']}.jpg"
+                    cover_path = album_dir / cover_name
+                    if not cover_path.is_file():
+                        shutil.copy2(snap_path, cover_path)
+                        conn.execute(
+                            "UPDATE bird_album SET cover_file = ? WHERE species_key = ?",
+                            (cover_name, row["species_key"]),
+                        )
+
                 if new_snap != snap or new_vid != vid:
                     conn.execute(
                         "UPDATE events SET snapshot_file = ?, video_file = ? WHERE id = ?",
@@ -273,7 +450,7 @@ class EventDB:
             "confidence": row["confidence"],
             "snapshot_file": snap,
             "video_file": vid,
-            "snapshot_url": f"/api/media/snapshots/{snap}" if snap else None,
-            "video_url": f"/api/media/recordings/{vid}" if vid else None,
+            "snapshot_url": f"/api/media/event_snapshots/{snap}" if snap else None,
+            "video_url": f"/api/media/event_recordings/{vid}" if vid else None,
             "size_bytes": row["size_bytes"],
         }

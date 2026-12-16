@@ -18,15 +18,28 @@ class Settings(BaseSettings):
     go2rtc_url: str = "http://127.0.0.1:1984"
     data_dir: Path = Path("data")
     max_storage_gb: float = 10.0
+    events_quota_ratio: float = 0.70
     default_lang: Literal["en", "ru"] = "en"
 
     @property
-    def snapshots_dir(self) -> Path:
-        return self.data_dir / "snapshots"
+    def gallery_snapshots_dir(self) -> Path:
+        return self.data_dir / "gallery" / "snapshots"
 
     @property
-    def recordings_dir(self) -> Path:
-        return self.data_dir / "recordings"
+    def gallery_recordings_dir(self) -> Path:
+        return self.data_dir / "gallery" / "recordings"
+
+    @property
+    def events_snapshots_dir(self) -> Path:
+        return self.data_dir / "events" / "snapshots"
+
+    @property
+    def events_recordings_dir(self) -> Path:
+        return self.data_dir / "events" / "recordings"
+
+    @property
+    def album_dir(self) -> Path:
+        return self.data_dir / "album"
 
 
 settings = Settings()

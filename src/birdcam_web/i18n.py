@@ -85,6 +85,8 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "push_disabled": "Notifications turned off",
         "push_denied": "Notifications are blocked in browser settings",
         "push_unsupported": "Install Birdcam to your Home Screen first to enable notifications",
+        "save_to_gallery_btn": "⭐ Save to Gallery",
+        "toast_saved_to_gallery": "Saved to protected Family Gallery!",
         "date_locale": "en-US",
     },
     "ru": {
@@ -164,6 +166,8 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "push_disabled": "Уведомления отключены",
         "push_denied": "Уведомления заблокированы в настройках браузера",
         "push_unsupported": "Установите Birdcam на экран «Домой», чтобы включить уведомления",
+        "save_to_gallery_btn": "⭐ В галерею",
+        "toast_saved_to_gallery": "Сохранено в семейную галерею!",
         "date_locale": "ru-RU",
     },
 }

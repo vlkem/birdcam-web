@@ -90,6 +90,7 @@ const els = {
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
     toast: document.getElementById("toast"),
+    modalPromote: document.getElementById("modalPromote"),
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -452,7 +453,7 @@ function renderRecentVisitors(recent) {
                 title: `${speciesName(ev)} · ${formatDate(ev.created_at)}`,
                 filename: mediaFile,
                 url: mediaUrl,
-                media_type: ev.video_file ? "recordings" : "snapshots",
+                media_type: ev.video_file ? "event_recordings" : "event_snapshots",
             });
         });
 
@@ -560,7 +561,7 @@ function renderEvents() {
 
         const mediaUrl = ev.video_url || ev.snapshot_url;
         const mediaFile = ev.video_file || ev.snapshot_file;
-        const mediaType = ev.video_file ? "recordings" : "snapshots";
+        const mediaType = ev.video_file ? "event_recordings" : "event_snapshots";
         const itemRef = mediaFile ? { media_type: mediaType, filename: mediaFile, url: mediaUrl } : null;
 
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
@@ -766,7 +767,11 @@ function openModal(item) {
     els.modalDownload.href = `${item.url}?download=true`;
     els.modalBody.innerHTML = "";
 
-    if (item.media_type === "snapshots") {
+    const isEventMedia =
+        item.media_type === "event_snapshots" || item.media_type === "event_recordings";
+    els.modalPromote.classList.toggle("hidden", !isEventMedia);
+
+    if (item.media_type.endsWith("snapshots")) {
         const img = document.createElement("img");
         img.src = item.url;
         img.alt = item.filename;
@@ -782,6 +787,7 @@ function openModal(item) {
 
     els.modal.classList.remove("hidden");
 }
+
 
 function closeModal() {
     els.modal.classList.add("hidden");
@@ -845,7 +851,7 @@ els.btnBatchDownload.addEventListener("click", async () => {
     els.btnBatchDownload.disabled = true;
     try {
         // On mobile browsers supporting file share, allow saving multiple snapshots directly to Photos
-        const allPhotos = items.length <= 10 && items.every((i) => i.media_type === "snapshots");
+        const allPhotos = items.length <= 10 && items.every((i) => i.media_type.endsWith("snapshots"));
         if (allPhotos && navigator.canShare) {
             try {
                 const files = await Promise.all(
@@ -1005,6 +1011,29 @@ els.modalClose.addEventListener("click", closeModal);
 els.modal.addEventListener("click", (e) => {
     if (e.target === els.modal) closeModal();
 });
+
+els.modalPromote.addEventListener("click", async () => {
+    if (!state.selectedItem) return;
+    els.modalPromote.disabled = true;
+    try {
+        await apiFetch("/api/media/promote", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                media_type: state.selectedItem.media_type,
+                filename: state.selectedItem.filename,
+            }),
+        });
+        showToast(t("toast_saved_to_gallery"));
+        els.modalPromote.classList.add("hidden");
+        await Promise.all([refreshMedia(true), refreshStatus()]);
+    } catch (err) {
+        showToast(err.message, true);
+    } finally {
+        els.modalPromote.disabled = false;
+    }
+});
+
 
 els.modalDelete.addEventListener("click", async () => {
     if (!state.selectedItem) return;

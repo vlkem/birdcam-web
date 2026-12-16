@@ -1,3 +1,4 @@
+import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -5,11 +6,20 @@ from typing import Literal
 
 from birdcam_web.config import settings
 
-MediaType = Literal["snapshots", "recordings"]
+MediaType = Literal[
+    "snapshots",
+    "recordings",
+    "event_snapshots",
+    "event_recordings",
+    "album",
+]
 
 ALLOWED_EXTENSIONS: dict[MediaType, set[str]] = {
     "snapshots": {".jpg", ".jpeg", ".png"},
     "recordings": {".mp4", ".mkv"},
+    "event_snapshots": {".jpg", ".jpeg", ".png"},
+    "event_recordings": {".mp4", ".mkv"},
+    "album": {".jpg", ".jpeg", ".png"},
 }
 
 
@@ -22,8 +32,26 @@ class MediaItem:
     url: str
 
 
+def ensure_storage_dirs() -> None:
+    for directory in (
+        settings.gallery_snapshots_dir,
+        settings.gallery_recordings_dir,
+        settings.events_snapshots_dir,
+        settings.events_recordings_dir,
+        settings.album_dir,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
 def _get_media_dir(media_type: MediaType) -> Path:
-    return settings.snapshots_dir if media_type == "snapshots" else settings.recordings_dir
+    mapping: dict[MediaType, Path] = {
+        "snapshots": settings.gallery_snapshots_dir,
+        "recordings": settings.gallery_recordings_dir,
+        "event_snapshots": settings.events_snapshots_dir,
+        "event_recordings": settings.events_recordings_dir,
+        "album": settings.album_dir,
+    }
+    return mapping[media_type]
 
 
 def resolve_media_path(media_type: MediaType, filename: str) -> Path:
@@ -32,13 +60,14 @@ def resolve_media_path(media_type: MediaType, filename: str) -> Path:
         raise ValueError("Invalid filename")
 
     base_dir = _get_media_dir(media_type).resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
     target = (base_dir / safe_name).resolve()
     if target.parent != base_dir:
         raise ValueError("Path traversal detected")
     return target
 
 
-def list_media(media_type: MediaType) -> list[MediaItem]:
+def list_media(media_type: Literal["snapshots", "recordings"]) -> list[MediaItem]:
     directory = _get_media_dir(media_type)
     if not directory.exists():
         return []
@@ -68,9 +97,9 @@ def list_media(media_type: MediaType) -> list[MediaItem]:
     return [item for _, item in items]
 
 
-def _all_media_files() -> list[tuple[float, int, Path]]:
+def _collect_zone_files(types: tuple[MediaType, ...]) -> list[tuple[float, int, Path]]:
     files: list[tuple[float, int, Path]] = []
-    for media_type in ("snapshots", "recordings"):
+    for media_type in types:
         directory = _get_media_dir(media_type)
         if not directory.exists():
             continue
@@ -83,8 +112,15 @@ def _all_media_files() -> list[tuple[float, int, Path]]:
 
 
 def get_storage_stats() -> dict[str, int | float]:
-    files = _all_media_files()
-    used_bytes = sum(size for _, size, _ in files)
+    gallery_files = _collect_zone_files(("snapshots", "recordings"))
+    event_files = _collect_zone_files(("event_snapshots", "event_recordings"))
+    album_files = _collect_zone_files(("album",))
+
+    gallery_bytes = sum(size for _, size, _ in gallery_files)
+    event_bytes = sum(size for _, size, _ in event_files)
+    album_bytes = sum(size for _, size, _ in album_files)
+
+    used_bytes = gallery_bytes + event_bytes + album_bytes
     max_bytes = int(settings.max_storage_gb * (1024**3))
     used_percent = round((used_bytes / max_bytes) * 100, 2) if max_bytes > 0 else 0.0
 
@@ -92,22 +128,20 @@ def get_storage_stats() -> dict[str, int | float]:
         "used_bytes": used_bytes,
         "max_bytes": max_bytes,
         "used_mb": round(used_bytes / (1024**2), 2),
+        "gallery_mb": round(gallery_bytes / (1024**2), 2),
+        "events_mb": round(event_bytes / (1024**2), 2),
         "max_gb": settings.max_storage_gb,
         "used_percent": min(used_percent, 100.0),
-        "total_files": len(files),
+        "total_files": len(gallery_files) + len(event_files),
     }
 
 
-def enforce_quota() -> list[str]:
-    """Delete oldest media files until total storage fits within MAX_STORAGE_GB."""
-    max_bytes = int(settings.max_storage_gb * (1024**3))
-    files = _all_media_files()
+def _enforce_zone_quota(types: tuple[MediaType, ...], max_bytes: int) -> list[str]:
+    files = _collect_zone_files(types)
     total_bytes = sum(size for _, size, _ in files)
-
     if total_bytes <= max_bytes:
         return []
 
-    # Sort oldest first
     files.sort(key=lambda entry: entry[0])
     deleted: list[str] = []
 
@@ -124,9 +158,75 @@ def enforce_quota() -> list[str]:
     return deleted
 
 
+def enforce_gallery_quota() -> list[str]:
+    gallery_ratio = max(0.1, 1.0 - settings.events_quota_ratio)
+    max_bytes = int(settings.max_storage_gb * gallery_ratio * (1024**3))
+    return _enforce_zone_quota(("snapshots", "recordings"), max_bytes)
+
+
+def enforce_events_quota() -> list[str]:
+    max_bytes = int(settings.max_storage_gb * settings.events_quota_ratio * (1024**3))
+    return _enforce_zone_quota(("event_snapshots", "event_recordings"), max_bytes)
+
+
+def promote_event_to_gallery(
+    media_type: Literal["event_snapshots", "event_recordings"],
+    filename: str,
+) -> MediaItem:
+    src_path = resolve_media_path(media_type, filename)
+    if not src_path.is_file():
+        raise FileNotFoundError("Source event file not found")
+
+    target_type: Literal["snapshots", "recordings"] = "snapshots" if media_type == "event_snapshots" else "recordings"
+    target_name = f"fav_{src_path.name}"
+    dst_path = resolve_media_path(target_type, target_name)
+
+    if not dst_path.exists():
+        shutil.copy2(src_path, dst_path)
+        enforce_gallery_quota()
+
+    stat = dst_path.stat()
+    return MediaItem(
+        filename=dst_path.name,
+        media_type=target_type,
+        size_bytes=stat.st_size,
+        created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
+        url=f"/api/media/{target_type}/{dst_path.name}",
+    )
+
+
 def delete_media(media_type: MediaType, filename: str) -> bool:
     path = resolve_media_path(media_type, filename)
     if not path.is_file():
         return False
     path.unlink()
     return True
+
+
+def migrate_legacy_storage(known_event_files: set[str]) -> None:
+    """One-time migration from flat data/snapshots & data/recordings into isolated zones."""
+    ensure_storage_dirs()
+    legacy_snaps = settings.data_dir / "snapshots"
+    legacy_recs = settings.data_dir / "recordings"
+
+    if legacy_snaps.is_dir():
+        for path in list(legacy_snaps.iterdir()):
+            if not path.is_file():
+                continue
+            dst_dir = (
+                settings.events_snapshots_dir if path.name in known_event_files else settings.gallery_snapshots_dir
+            )
+            dst = dst_dir / path.name
+            if not dst.exists():
+                shutil.move(str(path), str(dst))
+
+    if legacy_recs.is_dir():
+        for path in list(legacy_recs.iterdir()):
+            if not path.is_file():
+                continue
+            dst_dir = (
+                settings.events_recordings_dir if path.name in known_event_files else settings.gallery_recordings_dir
+            )
+            dst = dst_dir / path.name
+            if not dst.exists():
+                shutil.move(str(path), str(dst))

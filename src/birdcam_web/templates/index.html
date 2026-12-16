@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=5">
+    <link rel="stylesheet" href="/static/style.css?v=6">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -287,16 +287,18 @@
             </div>
             <div class="modal-body" id="modalBody"></div>
             <div class="modal-footer">
+                <button id="modalPromote" type="button" class="btn hidden">{{ t.save_to_gallery_btn }}</button>
                 <a id="modalDownload" class="btn btn-primary" download>{{ t.download_btn }}</a>
                 <button id="modalDelete" type="button" class="btn btn-danger">{{ t.delete_btn }}</button>
             </div>
+
         </div>
     </div>
 
     <div id="toast" class="toast hidden"></div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=5"></script>
+    <script src="/static/app.js?v=6"></script>
 </body>
 
 </html>

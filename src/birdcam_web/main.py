@@ -41,15 +41,19 @@ from birdcam_web.species import SPECIES_CATALOG
 from birdcam_web.storage import (
     MediaType,
     delete_media,
+    enforce_events_quota,
+    ensure_storage_dirs,
     get_storage_stats,
     list_media,
+    migrate_legacy_storage,
+    promote_event_to_gallery,
     resolve_media_path,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
-event_db = EventDB(settings.snapshots_dir.parent / "birdcam.db")
-push_service = PushService(settings.snapshots_dir.parent)
+event_db = EventDB(settings.data_dir / "birdcam.db")
+push_service = PushService(settings.data_dir)
 
 
 class MediaRef(BaseModel):
@@ -85,10 +89,14 @@ def require_auth(request: Request) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    settings.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    settings.recordings_dir.mkdir(parents=True, exist_ok=True)
+    ensure_storage_dirs()
     event_db.init_db()
-    event_db.sync_with_disk(settings.snapshots_dir, settings.recordings_dir)
+    migrate_legacy_storage(event_db.known_media_filenames())
+    event_db.sync_with_disk(
+        settings.events_snapshots_dir,
+        settings.events_recordings_dir,
+        settings.album_dir,
+    )
     push_service.ensure_keys()
     yield
     await camera_service.shutdown()
@@ -234,18 +242,30 @@ async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any
         )
 
     try:
-        snap = await camera_service.take_snapshot()
+        raw_jpeg = await camera_service.capture_frame_bytes()
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    snap_name, snap_size = camera_service.save_event_snapshot(raw_jpeg)
     species_key = random.choice(list(SPECIES_CATALOG.keys()))
     confidence = round(random.uniform(0.89, 0.99), 2)
+
     event = event_db.add_event(
         source="auto",
         species_key=species_key,
         confidence=confidence,
-        snapshot_file=snap.filename,
-        size_bytes=snap.size_bytes,
+        snapshot_file=snap_name,
+        size_bytes=snap_size,
+        album_dir=settings.album_dir,
+        clean_frame_bytes=raw_jpeg,
     )
+
+    for pruned_file in enforce_events_quota():
+        event_db.unlink_media_file(pruned_file, manual_delete=False)
+
     background_tasks.add_task(push_service.notify_bird_event, event, event_db)
     return event
 
@@ -284,6 +304,22 @@ async def api_record_stop() -> dict[str, Any]:
     return asdict(item)
 
 
+@app.post("/api/media/promote", dependencies=[Depends(require_auth)])
+async def api_promote_to_gallery(payload: MediaRef) -> dict[str, Any]:
+    if payload.media_type not in ("event_snapshots", "event_recordings"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only event media can be saved to gallery",
+        )
+    try:
+        item = promote_event_to_gallery(payload.media_type, payload.filename)  # type: ignore[arg-type]
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return asdict(item)
+
+
 @app.post("/api/media/batch-delete", dependencies=[Depends(require_auth)])
 async def api_batch_delete(payload: BatchMediaRequest) -> dict[str, int]:
     deleted_count = 0
@@ -296,7 +332,7 @@ async def api_batch_delete(payload: BatchMediaRequest) -> dict[str, int]:
         try:
             if delete_media(item.media_type, item.filename):
                 deleted_count += 1
-            event_db.unlink_media_file(item.filename)
+            event_db.unlink_media_file(item.filename, manual_delete=True, album_dir=settings.album_dir)
         except ValueError:
             continue
     return {"deleted": deleted_count}
@@ -365,7 +401,7 @@ async def api_delete_media_file(media_type: MediaType, filename: str) -> dict[st
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
-    event_db.unlink_media_file(filename)
+    event_db.unlink_media_file(filename, manual_delete=True, album_dir=settings.album_dir)
     return {"status": "deleted", "filename": filename}
 
 
