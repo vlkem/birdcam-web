@@ -18,6 +18,7 @@ const state = {
     mediaSource: null,
     streamConnected: false,
     userToggledMute: false,
+    mediaSignature: ""
 };
 
 
@@ -49,6 +50,8 @@ const els = {
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
     toast: document.getElementById("toast"),
+    iconMuted: document.getElementById("iconMuted"),
+    iconUnmuted: document.getElementById("iconUnmuted"),
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -105,12 +108,13 @@ async function apiFetch(url, options = {}) {
 }
 
 function updateRecordingUI() {
+    const label = els.btnRecord.querySelector(".btn-label");
     if (state.isRecording) {
-        els.btnRecord.textContent = t("stop_record_btn");
+        label.textContent = t("stop_record_btn");
         els.btnRecord.classList.add("btn-danger");
         els.recBadge.classList.remove("hidden");
     } else {
-        els.btnRecord.textContent = t("record_btn");
+        label.textContent = t("record_btn");
         els.btnRecord.classList.remove("btn-danger");
         els.recBadge.classList.add("hidden");
         els.recTimer.textContent = "00:00";
@@ -126,7 +130,10 @@ function tickRecordingTimer() {
 }
 
 function updateMuteButton() {
-    els.btnMute.textContent = els.video.muted ? t("unmute_btn") : t("mute_btn");
+    const label = els.btnMute.querySelector(".btn-label");
+    label.textContent = els.video.muted ? t("unmute_btn") : t("mute_btn");
+    els.iconMuted.classList.toggle("hidden", !els.video.muted);
+    els.iconUnmuted.classList.toggle("hidden", els.video.muted);
 }
 
 function startPlaybackWithSmartAudio() {
@@ -325,12 +332,20 @@ function renderGallery() {
 
 async function refreshMedia() {
     try {
-        state.media = await apiFetch("/api/media");
+        const data = await apiFetch("/api/media");
+        const signature = JSON.stringify({
+            s: (data.snapshots || []).map((i) => i.filename),
+            r: (data.recordings || []).map((i) => i.filename),
+        });
+        if (signature === state.mediaSignature) return;
+        state.mediaSignature = signature;
+        state.media = data;
         renderGallery();
     } catch {
         // handled in apiFetch
     }
 }
+
 
 function openModal(item) {
     state.selectedItem = item;
@@ -444,4 +459,5 @@ els.modalDelete.addEventListener("click", async () => {
 refreshStatus();
 refreshMedia();
 setInterval(refreshStatus, 5000);
+setInterval(refreshMedia, 5000);
 setInterval(tickRecordingTimer, 1000);

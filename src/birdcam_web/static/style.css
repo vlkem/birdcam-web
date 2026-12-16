@@ -186,6 +186,13 @@ body {
     user-select: none;
 }
 
+.btn-icon {
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+}
+
+
 .btn:active:not(:disabled) {
     transform: scale(0.97);
     background: #2f405b;

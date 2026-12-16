@@ -68,16 +68,54 @@
             </div>
 
             <div class="controls-bar">
-                <div class="controls-group">
-                    <button id="btnSnapshot" type="button" class="btn">{{ t.snapshot_btn }}</button>
-                    <button id="btnRecord" type="button" class="btn">{{ t.record_btn }}</button>
-                </div>
+                <button id="btnSnapshot" type="button" class="btn">
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                        <circle cx="12" cy="13" r="4" />
+                    </svg>
+                    <span class="btn-label">{{ t.snapshot_btn }}</span>
+                </button>
 
-                <div class="controls-group">
-                    <button id="btnMute" type="button" class="btn">{{ t.unmute_btn }}</button>
-                    <button id="btnFullscreen" type="button" class="btn">{{ t.fullscreen_btn }}</button>
-                    <button id="btnReconnect" type="button" class="btn">{{ t.reconnect_btn }}</button>
-                </div>
+                <button id="btnRecord" type="button" class="btn">
+                    <span class="btn-label">{{ t.record_btn }}</span>
+                </button>
+
+                <button id="btnMute" type="button" class="btn">
+                    <svg id="iconMuted" class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                        <line x1="23" y1="9" x2="17" y2="15" />
+                        <line x1="17" y1="9" x2="23" y2="15" />
+                    </svg>
+                    <svg id="iconUnmuted" class="btn-icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                    </svg>
+                    <span class="btn-label">{{ t.unmute_btn }}</span>
+                </button>
+
+                <button id="btnFullscreen" type="button" class="btn">
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="15 3 21 3 21 9" />
+                        <polyline points="9 21 3 21 3 15" />
+                        <line x1="21" y1="3" x2="14" y2="10" />
+                        <line x1="3" y1="21" x2="10" y2="14" />
+                    </svg>
+                    <span class="btn-label">{{ t.fullscreen_btn }}</span>
+                </button>
+
+                <button id="btnReconnect" type="button" class="btn">
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="23 4 23 10 17 10" />
+                        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                    </svg>
+                    <span class="btn-label">{{ t.reconnect_btn }}</span>
+                </button>
             </div>
         </section>
 
