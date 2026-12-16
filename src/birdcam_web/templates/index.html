@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=4">
+    <link rel="stylesheet" href="/static/style.css?v=5">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -37,6 +37,16 @@
                             <div id="storageFill" class="storage-fill"></div>
                         </div>
                     </div>
+
+                    <button id="btnPush" type="button" class="btn btn-ghost push-btn" title="{{ t.push_enable_title }}"
+                        aria-label="{{ t.push_enable_title }}">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                            stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                            <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                        </svg>
+                    </button>
+
 
                     <div class="lang-switch" role="group" aria-label="Language">
                         <button type="button" class="lang-btn {% if lang == 'ru' %}active{% endif %}"
@@ -286,7 +296,7 @@
     <div id="toast" class="toast hidden"></div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=4"></script>
+    <script src="/static/app.js?v=5"></script>
 </body>
 
 </html>

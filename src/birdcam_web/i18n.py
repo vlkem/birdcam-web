@@ -80,6 +80,11 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "selected_count": "Selected: {count}",
         "confirm_batch_delete": "Delete {count} selected items?",
         "toast_batch_deleted": "Deleted {count} items",
+        "push_enable_title": "Enable bird notifications",
+        "push_enabled": "Bird notifications enabled!",
+        "push_disabled": "Notifications turned off",
+        "push_denied": "Notifications are blocked in browser settings",
+        "push_unsupported": "Install Birdcam to your Home Screen first to enable notifications",
         "date_locale": "en-US",
     },
     "ru": {
@@ -154,6 +159,11 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "selected_count": "Выбрано: {count}",
         "confirm_batch_delete": "Удалить выбранные файлы ({count} шт.)?",
         "toast_batch_deleted": "Удалено файлов: {count}",
+        "push_enable_title": "Уведомления о прилёте птиц",
+        "push_enabled": "Уведомления о птицах включены!",
+        "push_disabled": "Уведомления отключены",
+        "push_denied": "Уведомления заблокированы в настройках браузера",
+        "push_unsupported": "Установите Birdcam на экран «Домой», чтобы включить уведомления",
         "date_locale": "ru-RU",
     },
 }

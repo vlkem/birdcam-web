@@ -36,6 +36,7 @@ from birdcam_web.camera import camera_service
 from birdcam_web.config import settings
 from birdcam_web.db import EventDB
 from birdcam_web.i18n import get_lang, get_translations
+from birdcam_web.push import PushService
 from birdcam_web.species import SPECIES_CATALOG
 from birdcam_web.storage import (
     MediaType,
@@ -48,6 +49,7 @@ from birdcam_web.storage import (
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 event_db = EventDB(settings.snapshots_dir.parent / "birdcam.db")
+push_service = PushService(settings.snapshots_dir.parent)
 
 
 class MediaRef(BaseModel):
@@ -57,6 +59,20 @@ class MediaRef(BaseModel):
 
 class BatchMediaRequest(BaseModel):
     items: list[MediaRef]
+
+
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscribeRequest(BaseModel):
+    endpoint: str
+    keys: PushKeys
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str
 
 
 def require_auth(request: Request) -> None:
@@ -73,12 +89,22 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings.recordings_dir.mkdir(parents=True, exist_ok=True)
     event_db.init_db()
     event_db.sync_with_disk(settings.snapshots_dir, settings.recordings_dir)
+    push_service.ensure_keys()
     yield
     await camera_service.shutdown()
 
 
 app = FastAPI(title="Birdcam Web", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker() -> FileResponse:
+    return FileResponse(
+        BASE_DIR / "static" / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -174,24 +200,54 @@ async def api_album() -> dict[str, Any]:
     }
 
 
+@app.get("/api/push/vapid-public-key", dependencies=[Depends(require_auth)])
+async def api_vapid_public_key() -> dict[str, str]:
+    return {"public_key": push_service.ensure_keys()}
+
+
+@app.post("/api/push/subscribe", dependencies=[Depends(require_auth)])
+async def api_push_subscribe(
+    payload: PushSubscribeRequest,
+    request: Request,
+) -> dict[str, str]:
+    event_db.upsert_push_subscription(
+        endpoint=payload.endpoint,
+        p256dh=payload.keys.p256dh,
+        auth=payload.keys.auth,
+        lang=get_lang(request),
+    )
+    return {"status": "subscribed"}
+
+
+@app.post("/api/push/unsubscribe", dependencies=[Depends(require_auth)])
+async def api_push_unsubscribe(payload: PushUnsubscribeRequest) -> dict[str, str]:
+    event_db.remove_push_subscription(payload.endpoint)
+    return {"status": "unsubscribed"}
+
+
 @app.post("/api/events/simulate", dependencies=[Depends(require_auth)])
-async def api_simulate_event() -> dict[str, Any]:
+async def api_simulate_event(background_tasks: BackgroundTasks) -> dict[str, Any]:
     if settings.camera_mode != "demo":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Simulation is available only in demo mode",
         )
 
-    snap = await camera_service.take_snapshot()
+    try:
+        snap = await camera_service.take_snapshot()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     species_key = random.choice(list(SPECIES_CATALOG.keys()))
     confidence = round(random.uniform(0.89, 0.99), 2)
-    return event_db.add_event(
+    event = event_db.add_event(
         source="auto",
         species_key=species_key,
         confidence=confidence,
         snapshot_file=snap.filename,
         size_bytes=snap.size_bytes,
     )
+    background_tasks.add_task(push_service.notify_bird_event, event, event_db)
+    return event
 
 
 @app.get("/api/media", dependencies=[Depends(require_auth)])

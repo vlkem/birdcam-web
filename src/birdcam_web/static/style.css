@@ -1208,3 +1208,33 @@ body.app-shell {
     align-items: center;
     gap: 6px;
 }
+
+
+/* Push notification bell button */
+.push-btn {
+    position: relative;
+    padding: 7px 9px;
+}
+
+.push-btn svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+}
+
+.push-btn.active {
+    color: var(--accent, #22c55e);
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.12);
+}
+
+.push-btn.active::after {
+    content: "";
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent, #22c55e);
+}

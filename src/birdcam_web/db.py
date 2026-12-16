@@ -37,6 +37,13 @@ class EventDB:
                     video_file TEXT,
                     size_bytes INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    lang TEXT NOT NULL DEFAULT 'ru',
+                    created_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_events_date
                     ON events(event_date DESC, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_events_species
@@ -216,6 +223,40 @@ class EventDB:
                         (new_snap, new_vid, row["id"]),
                     )
             conn.execute("DELETE FROM events WHERE snapshot_file IS NULL AND video_file IS NULL")
+
+    def upsert_push_subscription(
+        self,
+        *,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        lang: str = "ru",
+    ) -> None:
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, lang, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    lang = excluded.lang
+                """,
+                (endpoint, p256dh, auth, lang, now),
+            )
+
+    def remove_push_subscription(self, endpoint: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                (endpoint,),
+            )
+
+    def list_push_subscriptions(self) -> list[dict[str, str]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT endpoint, p256dh, auth, lang FROM push_subscriptions").fetchall()
+        return [dict(r) for r in rows]
 
     @staticmethod
     def _format_event_row(row: sqlite3.Row) -> dict[str, Any]:

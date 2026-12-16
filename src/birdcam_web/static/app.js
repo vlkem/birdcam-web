@@ -1025,3 +1025,88 @@ refreshMedia();
 setInterval(refreshStatus, 5000);
 setInterval(refreshMedia, 5000);
 setInterval(tickRecordingTimer, 1000);
+
+
+/* WEB PUSH NOTIFICATIONS */
+const btnPush = document.getElementById("btnPush");
+
+function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const rawData = window.atob(base64);
+    return Uint8Array.from([...rawData].map((ch) => ch.charCodeAt(0)));
+}
+
+async function initPushUI() {
+    if (!btnPush) return;
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("view") === "events") {
+        switchView("events");
+        window.history.replaceState({}, "", "/");
+    }
+
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+        btnPush.addEventListener("click", () => showToast(t("push_unsupported"), true));
+        return;
+    }
+
+    navigator.serviceWorker.addEventListener("message", (event) => {
+        if (event.data?.type === "OPEN_VIEW" && event.data.view) {
+            switchView(event.data.view);
+        }
+    });
+
+    try {
+        const reg = await navigator.serviceWorker.register("/sw.js");
+        const existingSub = await reg.pushManager.getSubscription();
+        btnPush.classList.toggle("active", Boolean(existingSub));
+
+        btnPush.addEventListener("click", async () => {
+            btnPush.disabled = true;
+            try {
+                const currentSub = await reg.pushManager.getSubscription();
+                if (currentSub) {
+                    await apiFetch("/api/push/unsubscribe", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ endpoint: currentSub.endpoint }),
+                    });
+                    await currentSub.unsubscribe();
+                    btnPush.classList.remove("active");
+                    showToast(t("push_disabled"));
+                    return;
+                }
+
+                const permission = await Notification.requestPermission();
+                if (permission !== "granted") {
+                    showToast(t("push_denied"), true);
+                    return;
+                }
+
+                const { public_key: publicKey } = await apiFetch("/api/push/vapid-public-key");
+                const newSub = await reg.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlBase64ToUint8Array(publicKey),
+                });
+
+                await apiFetch("/api/push/subscribe", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(newSub.toJSON()),
+                });
+
+                btnPush.classList.add("active");
+                showToast(t("push_enabled"));
+            } catch (err) {
+                showToast(err.message, true);
+            } finally {
+                btnPush.disabled = false;
+            }
+        });
+    } catch {
+        btnPush.addEventListener("click", () => showToast(t("push_unsupported"), true));
+    }
+}
+
+initPushUI();
