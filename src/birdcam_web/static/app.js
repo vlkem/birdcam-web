@@ -19,16 +19,21 @@ const state = {
     events: [],
     recentEvents: [],
     eventDates: [],
+    todaySummary: null,
+    catalog: [],
     album: [],
+    undiscovered: [],
     totalCatalog: 12,
     latestEventId: null,
     media: { snapshots: [], recordings: [] },
     mediaSignature: "",
     selectionMode: false,
     selectionEnteredAt: 0,
-    selectedMap: new Map(), // key -> { media_type, filename, url, all_files? }
+    selectedMap: new Map(),
     isRecording: false,
     recordingStartedAt: null,
+    aiActiveVisit: null,
+    aiClipRecording: false,
     go2rtcOnline: false,
     isTalking: false,
     talkStream: null,
@@ -36,6 +41,7 @@ const state = {
     talkWs: null,
     wasMutedBeforeTalk: true,
     selectedItem: null,
+    selectedEvent: null,
     ws: null,
     mediaSource: null,
     streamConnected: false,
@@ -78,12 +84,15 @@ const els = {
     btnSelectEvents: document.getElementById("btnSelectEvents"),
     btnEventsList: document.getElementById("btnEventsList"),
     btnEventsGrid: document.getElementById("btnEventsGrid"),
+    todaySummaryCard: document.getElementById("todaySummaryCard"),
     filterDate: document.getElementById("filterDate"),
     filterSpecies: document.getElementById("filterSpecies"),
     btnResetFilters: document.getElementById("btnResetFilters"),
     eventsContainer: document.getElementById("eventsContainer"),
     albumProgress: document.getElementById("albumProgress"),
     albumGrid: document.getElementById("albumGrid"),
+    undiscoveredSection: document.getElementById("undiscoveredSection"),
+    undiscoveredGrid: document.getElementById("undiscoveredGrid"),
     tabSnapshots: document.getElementById("tabSnapshots"),
     tabRecordings: document.getElementById("tabRecordings"),
     btnSelectGallery: document.getElementById("btnSelectGallery"),
@@ -97,13 +106,21 @@ const els = {
     btnSelectionCancel: document.getElementById("btnSelectionCancel"),
     modal: document.getElementById("mediaModal"),
     modalTitle: document.getElementById("modalTitle"),
+    modalProtectedBanner: document.getElementById("modalProtectedBanner"),
+    modalFixPanel: document.getElementById("modalFixPanel"),
+    modalSpeciesSelect: document.getElementById("modalSpeciesSelect"),
+    btnApplySpecies: document.getElementById("btnApplySpecies"),
+    btnForceDeleteEvent: document.getElementById("btnForceDeleteEvent"),
     modalBody: document.getElementById("modalBody"),
+    modalFixBtn: document.getElementById("modalFixBtn"),
+    modalPromote: document.getElementById("modalPromote"),
     modalDownload: document.getElementById("modalDownload"),
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
-    toast: document.getElementById("toast"),
-    modalPromote: document.getElementById("modalPromote"),
     modalVariants: document.getElementById("modalVariants"),
+    toast: document.getElementById("toast"),
+    toastText: document.getElementById("toastText"),
+    toastAction: document.getElementById("toastAction"),
 };
 
 document.querySelectorAll(".lang-btn").forEach((btn) => {
@@ -115,13 +132,57 @@ document.querySelectorAll(".lang-btn").forEach((btn) => {
 });
 
 let toastTimer = null;
+let currentToastAction = null;
 
-function showToast(message, isError = false) {
-    els.toast.textContent = message;
+els.toastAction.addEventListener("click", () => {
+    const fn = currentToastAction;
+    els.toast.classList.add("hidden");
+    clearTimeout(toastTimer);
+    if (fn) fn();
+});
+
+function showToast(message, isError = false, action = null) {
+    els.toastText.textContent = message;
     els.toast.classList.toggle("error", isError);
+
+    if (action && action.label && action.onClick) {
+        currentToastAction = action.onClick;
+        els.toastAction.textContent = action.label;
+        els.toastAction.classList.remove("hidden");
+    } else {
+        currentToastAction = null;
+        els.toastAction.classList.add("hidden");
+    }
+
     els.toast.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3200);
+    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), action ? 6500 : 3400);
+}
+
+async function saveMediaToPhone(item) {
+    const isMobile =
+        navigator.maxTouchPoints > 0 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isMobile && navigator.canShare) {
+        try {
+            const resp = await fetch(item.url);
+            const blob = await resp.blob();
+            const defaultMime = item.media_type.endsWith("snapshots") ? "image/jpeg" : "video/mp4";
+            const file = new File([blob], item.filename, { type: blob.type || defaultMime });
+            if (navigator.canShare({ files: [file] })) {
+                await navigator.share({ files: [file] });
+                return;
+            }
+        } catch (err) {
+            if (err.name === "AbortError") return;
+        }
+    }
+
+    const link = document.createElement("a");
+    link.href = `${item.url}?download=true`;
+    link.download = item.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
 }
 
 function formatBytes(bytes) {
@@ -144,6 +205,23 @@ function speciesName(item) {
     return (isRu ? item.species_ru || item.name_ru : item.species_en || item.name_en) || "Bird";
 }
 
+function friendlyGalleryTitle(item) {
+    const isFav = item.filename.startsWith("fav_");
+    if (item.media_type === "snapshots") {
+        return isFav ? t("gallery_item_fav_photo") : t("gallery_item_snapshot");
+    }
+    return isFav ? t("gallery_item_fav_video") : t("gallery_item_recording");
+}
+
+function isEventCurrentlyRecording(ev) {
+    return Boolean(
+        state.aiClipRecording &&
+        !ev.video_file &&
+        state.recentEvents.length > 0 &&
+        state.recentEvents[0].id === ev.id
+    );
+}
+
 async function apiFetch(url, options = {}) {
     const resp = await fetch(url, options);
     if (resp.status === 401) {
@@ -163,7 +241,7 @@ async function apiFetch(url, options = {}) {
     return resp.json();
 }
 
-/* MULTI-SELECT HELPERS (History Back Swipe + Click Outside + Escape) */
+/* MULTI-SELECT HELPERS */
 function makeSelectKey(mediaType, filename) {
     return `${mediaType}:${filename}`;
 }
@@ -237,7 +315,6 @@ document.addEventListener("keydown", (e) => {
     }
 });
 
-// Tap / click on empty space outside cards & controls exits multi-select mode
 document.addEventListener("click", (e) => {
     if (!state.selectionMode) return;
     if (Date.now() - state.selectionEnteredAt < 350) return;
@@ -540,6 +617,7 @@ window.addEventListener("pagehide", () => {
     if (state.isTalking) stopTalkback(false);
 });
 
+/* LIVE MSE STREAM */
 function connectStream() {
     disconnectStream();
     if (!("MediaSource" in window)) return;
@@ -648,6 +726,7 @@ function renderRecentVisitors(recent) {
         row.className = "recent-item";
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
         const thumbSrc = ev.snapshot_url || ev.clean_snapshot_url;
+        const recNow = isEventCurrentlyRecording(ev);
 
         row.innerHTML = `
             <div class="recent-item-left">
@@ -656,14 +735,13 @@ function renderRecentVisitors(recent) {
                 </div>
                 <span class="recent-title">${speciesName(ev)}</span>
                 ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+                ${ev.is_protected ? `<span class="protected-pill">${t("protected_badge")}</span>` : ""}
+                ${recNow ? `<span class="rec-pill">${t("visit_recording_badge")}</span>` : ""}
             </div>
             <span class="recent-meta">${formatDate(ev.created_at)}</span>
         `;
 
-        row.addEventListener("click", () => {
-            openEventModal(ev);
-        });
-
+        row.addEventListener("click", () => openEventModal(ev));
         els.recentVisitorsList.appendChild(row);
     }
 }
@@ -671,9 +749,13 @@ function renderRecentVisitors(recent) {
 async function refreshStatus() {
     try {
         const data = await apiFetch("/api/status");
-        const { camera, storage, recent_events: recent = [] } = data;
+        const { camera, storage, ai = {}, recent_events: recent = [], today_summary: summary } = data;
 
         state.go2rtcOnline = Boolean(camera.go2rtc_online);
+        state.aiActiveVisit = ai.active_visit || null;
+        state.aiClipRecording = Boolean(ai.clip_recording || camera.is_event_recording);
+        if (summary) state.todaySummary = summary;
+
         els.statusPill.classList.remove("online", "sleeping");
         if (camera.go2rtc_online) {
             els.statusPill.classList.add("online");
@@ -698,9 +780,17 @@ async function refreshStatus() {
         els.storageText.textContent = `${storage.used_mb} ${t("mb")} / ${storage.max_gb} ${t("gb")}`;
         els.storageFill.style.width = `${storage.used_percent}%`;
 
-        const sig = JSON.stringify(
-            recent.map((r) => [r.id, r.video_file, r.snapshot_file, r.clean_snapshot_file])
-        );
+        const sig = JSON.stringify({
+            rec: state.aiClipRecording,
+            items: recent.map((r) => [
+                r.id,
+                r.species_key,
+                r.confidence,
+                r.video_file,
+                r.snapshot_file,
+                r.is_protected,
+            ]),
+        });
         if (sig !== state.latestEventId) {
             state.latestEventId = sig;
             state.recentEvents = recent;
@@ -717,14 +807,52 @@ async function refreshStatus() {
     }
 }
 
-/* EVENTS */
+/* EVENTS & TODAY'S FEEDER DIARY */
+function renderTodaySummary() {
+    if (!els.todaySummaryCard) return;
+    const s = state.todaySummary;
+    if (!s || !s.visits_today) {
+        els.todaySummaryCard.innerHTML = `
+            <div class="summary-title">🐦 ${t("diary_title")}</div>
+            <div class="summary-empty">${t("diary_empty")}</div>
+        `;
+        return;
+    }
+
+    const topGuest = isRu ? s.top_species_ru : s.top_species_en;
+    const topLabel = topGuest ? `${topGuest} (${s.top_species_count})` : "—";
+
+    els.todaySummaryCard.innerHTML = `
+        <div class="summary-title">🐦 ${t("diary_title")}</div>
+        <div class="summary-grid">
+            <div class="summary-stat">
+                <div class="summary-val">${s.visits_today}</div>
+                <div class="summary-lbl">${t("diary_visits")}</div>
+            </div>
+            <div class="summary-stat">
+                <div class="summary-val">${s.unique_species_today}</div>
+                <div class="summary-lbl">${t("diary_species")}</div>
+            </div>
+            <div class="summary-stat">
+                <div class="summary-val">${s.peak_hour || "—"}</div>
+                <div class="summary-lbl">${t("diary_peak_hour")}</div>
+            </div>
+            <div class="summary-stat">
+                <div class="summary-val" title="${topLabel}">${topLabel}</div>
+                <div class="summary-lbl">${t("diary_top_guest")}</div>
+            </div>
+        </div>
+    `;
+}
+
 function updateResetFilterButton() {
     const hasFilter = Boolean(state.filterDate || state.filterSpecies);
     els.btnResetFilters.classList.toggle("hidden", !hasFilter);
 }
 
 function populateDateFilter(dates) {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const now = new Date();
+    const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const current = state.filterDate;
     els.filterDate.innerHTML = `<option value="">${t("all_dates")}</option>`;
     for (const d of dates) {
@@ -751,6 +879,7 @@ function populateSpeciesFilter(albumItems) {
 }
 
 function renderEvents() {
+    renderTodaySummary();
     updateResetFilterButton();
     els.eventsContainer.className = state.eventsLayout === "grid" ? "events-grid" : "events-list";
     els.btnEventsList.classList.toggle("active", state.eventsLayout === "list");
@@ -771,15 +900,21 @@ function renderEvents() {
 
         const allFiles = buildEventFilesList(ev);
         const primary = allFiles[0] || null;
-        const itemRef = primary ? { ...primary, all_files: allFiles } : null;
+        const itemRef = primary
+            ? { ...primary, all_files: allFiles, is_protected: Boolean(ev.is_protected) }
+            : null;
 
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
+        const recNow = isEventCurrentlyRecording(ev);
+
         const info = document.createElement("div");
         info.className = "event-info";
         info.innerHTML = `
             <div class="event-title-row">
                 <span class="event-species">${speciesName(ev)}</span>
                 ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+                ${ev.is_protected ? `<span class="protected-pill">${t("protected_badge")}</span>` : ""}
+                ${recNow ? `<span class="rec-pill">${t("visit_recording_badge")}</span>` : ""}
             </div>
             <div class="event-time">${formatDate(ev.created_at)}</div>
         `;
@@ -798,10 +933,7 @@ function renderEvents() {
         }
 
         card.append(info, thumb);
-        attachSelectableBehavior(card, itemRef, () => {
-            openEventModal(ev);
-        });
-
+        attachSelectableBehavior(card, itemRef, () => openEventModal(ev));
         els.eventsContainer.appendChild(card);
     }
 }
@@ -819,7 +951,11 @@ async function refreshEvents() {
         ]);
         state.events = eventsData.events || [];
         state.eventDates = eventsData.dates || [];
+        if (eventsData.today_summary) state.todaySummary = eventsData.today_summary;
+        if (eventsData.catalog) state.catalog = eventsData.catalog;
+
         state.album = albumData.species || [];
+        state.undiscovered = albumData.undiscovered || [];
         state.totalCatalog = albumData.total_catalog || 12;
 
         populateDateFilter(state.eventDates);
@@ -830,7 +966,13 @@ async function refreshEvents() {
     }
 }
 
-/* BIRD ALBUM */
+/* BIRD ALBUM + UNDISCOVERED SILHOUETTES */
+const SILHOUETTE_SVG = `
+<svg class="bird-silhouette" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M21.5 7.2l-2.1-.6c-.5-2.3-2.5-4.1-5-4.1-2.8 0-5.1 2.2-5.2 5L3.3 15c-.5.6-.1 1.5.7 1.5h4.3l-1.5 3.8c-.2.5.2 1 .7 1 .3 0 .6-.2.7-.5L10 17h2.2l-.9 3.1c-.1.5.2 1 .7 1 .3 0 .6-.2.7-.5l1.2-3.7c3.3-.6 5.7-3.5 5.7-6.9 0-.6-.1-1.2-.2-1.7l2.1-.6c.4-.1.4-.4 0-.5z"/>
+</svg>
+`;
+
 function renderAlbum() {
     els.albumProgress.textContent = t("album_progress", {
         found: state.album.length,
@@ -843,39 +985,68 @@ function renderAlbum() {
         empty.className = "empty-state";
         empty.textContent = t("empty_album");
         els.albumGrid.appendChild(empty);
+    } else {
+        for (const sp of state.album) {
+            const card = document.createElement("div");
+            card.className = "album-card";
+
+            const diet = isRu ? sp.diet_ru : sp.diet_en;
+            const fact = isRu ? sp.fact_ru : sp.fact_en;
+
+            card.innerHTML = `
+                <div class="album-cover">
+                    ${sp.cover_url ? `<img src="${sp.cover_url}" alt="${speciesName(sp)}" loading="lazy">` : "🐦"}
+                    <span class="album-visits">${t("visits_badge", { count: sp.visits_count })}</span>
+                </div>
+                <div class="album-body">
+                    <h3 class="album-title">${speciesName(sp)}</h3>
+                    <div class="album-detail"><strong>${t("diet_label")}:</strong> ${diet}</div>
+                    <div class="album-detail"><strong>${t("fact_label")}:</strong> ${fact}</div>
+                    <div class="album-footer">
+                        <div class="album-dates">
+                            <span>${t("first_seen_label")}: ${formatDate(sp.first_seen)}</span>
+                            <span>${t("last_seen_label")}: ${formatDate(sp.last_seen)}</span>
+                        </div>
+                        <button type="button" class="btn btn-sm album-jump-btn">${t("view_visits_btn")}</button>
+                    </div>
+                </div>
+            `;
+
+            card.querySelector(".album-jump-btn").addEventListener("click", () => {
+                state.filterSpecies = sp.species_key;
+                state.filterDate = "";
+                switchView("events");
+            });
+
+            els.albumGrid.appendChild(card);
+        }
+    }
+
+    els.undiscoveredGrid.innerHTML = "";
+    if (state.undiscovered.length === 0) {
+        els.undiscoveredSection.classList.add("hidden");
         return;
     }
 
-    for (const sp of state.album) {
+    els.undiscoveredSection.classList.remove("hidden");
+    for (const sp of state.undiscovered) {
         const card = document.createElement("div");
-        card.className = "album-card";
-
+        card.className = "album-card undiscovered-card";
         const diet = isRu ? sp.diet_ru : sp.diet_en;
         const fact = isRu ? sp.fact_ru : sp.fact_en;
 
         card.innerHTML = `
-            <div class="album-cover">
-                ${sp.cover_url ? `<img src="${sp.cover_url}" alt="${speciesName(sp)}" loading="lazy">` : "🐦"}
-                <span class="album-visits">${t("visits_badge", { count: sp.visits_count })}</span>
+            <div class="album-cover undiscovered-cover">
+                ${SILHOUETTE_SVG}
+                <span class="undiscovered-pill">${t("undiscovered_badge")}</span>
             </div>
             <div class="album-body">
                 <h3 class="album-title">${speciesName(sp)}</h3>
-                <div class="album-detail"><strong>${t("diet_label")}:</strong> ${diet}</div>
+                <div class="album-detail"><strong>${t("attract_tip_label")}:</strong> ${diet}</div>
                 <div class="album-detail"><strong>${t("fact_label")}:</strong> ${fact}</div>
-                <div class="album-footer">
-                    <span>${t("last_seen_label")}: ${formatDate(sp.last_seen)}</span>
-                    <button type="button" class="btn btn-sm album-jump-btn">${t("view_visits_btn")}</button>
-                </div>
             </div>
         `;
-
-        card.querySelector(".album-jump-btn").addEventListener("click", () => {
-            state.filterSpecies = sp.species_key;
-            state.filterDate = "";
-            switchView("events");
-        });
-
-        els.albumGrid.appendChild(card);
+        els.undiscoveredGrid.appendChild(card);
     }
 }
 
@@ -883,6 +1054,7 @@ async function refreshAlbum() {
     try {
         const data = await apiFetch("/api/album");
         state.album = data.species || [];
+        state.undiscovered = data.undiscovered || [];
         state.totalCatalog = data.total_catalog || 12;
         renderAlbum();
     } catch {
@@ -890,7 +1062,7 @@ async function refreshAlbum() {
     }
 }
 
-/* GALLERY */
+/* SHARED FAMILY GALLERY */
 function renderGallery() {
     const items = state.media[state.activeTab] || [];
     els.countSnapshots.textContent = state.media.snapshots.length;
@@ -912,6 +1084,7 @@ function renderGallery() {
     for (const item of items) {
         const card = document.createElement("div");
         card.className = "media-card";
+        const displayTitle = friendlyGalleryTitle(item);
 
         const thumb = document.createElement("div");
         thumb.className = "media-thumb";
@@ -919,9 +1092,18 @@ function renderGallery() {
         if (item.media_type === "snapshots") {
             const img = document.createElement("img");
             img.src = item.url;
-            img.alt = item.filename;
+            img.alt = displayTitle;
             img.loading = "lazy";
             thumb.appendChild(img);
+        } else if (item.thumb_url) {
+            const img = document.createElement("img");
+            img.src = item.thumb_url;
+            img.alt = displayTitle;
+            img.loading = "lazy";
+            const playBadge = document.createElement("span");
+            playBadge.className = "video-play-badge";
+            playBadge.textContent = "▶";
+            thumb.append(img, playBadge);
         } else {
             const icon = document.createElement("div");
             icon.className = "video-thumb-icon";
@@ -932,7 +1114,7 @@ function renderGallery() {
         const meta = document.createElement("div");
         meta.className = "media-meta";
         meta.innerHTML = `
-            <div class="media-name">${item.filename}</div>
+            <div class="media-name" title="${item.filename}">${displayTitle}</div>
             <div class="media-sub">
                 <span>${formatDate(item.created_at)}</span>
                 <span>${formatBytes(item.size_bytes)}</span>
@@ -940,10 +1122,17 @@ function renderGallery() {
         `;
 
         card.append(thumb, meta);
+        const modalItem = {
+            ...item,
+            title: `${displayTitle} · ${formatDate(item.created_at)}`,
+        };
         attachSelectableBehavior(
             card,
             { media_type: item.media_type, filename: item.filename, url: item.url },
-            () => openModal(item)
+            () => {
+                state.selectedEvent = null;
+                openModal(modalItem);
+            }
         );
         els.mediaGrid.appendChild(card);
     }
@@ -954,7 +1143,7 @@ async function refreshMedia(force = false) {
         const data = await apiFetch("/api/media");
         const signature = JSON.stringify({
             s: (data.snapshots || []).map((i) => i.filename),
-            r: (data.recordings || []).map((i) => i.filename),
+            r: (data.recordings || []).map((i) => [i.filename, i.thumb_url]),
         });
         if (!force && signature === state.mediaSignature) return;
         state.mediaSignature = signature;
@@ -962,6 +1151,29 @@ async function refreshMedia(force = false) {
         renderGallery();
     } catch {
         // handled in apiFetch
+    }
+}
+
+/* MODAL + SPECIES CORRECTION + PROTECTION */
+async function ensureCatalogLoaded() {
+    if (state.catalog.length > 0) return;
+    try {
+        const data = await apiFetch("/api/events");
+        if (data.catalog) state.catalog = data.catalog;
+    } catch {
+        // ignore
+    }
+}
+
+async function populateFixSpeciesSelect(currentKey) {
+    await ensureCatalogLoaded();
+    els.modalSpeciesSelect.innerHTML = "";
+    for (const sp of state.catalog) {
+        const opt = document.createElement("option");
+        opt.value = sp.species_key;
+        opt.textContent = speciesName(sp);
+        if (sp.species_key === currentKey) opt.selected = true;
+        els.modalSpeciesSelect.appendChild(opt);
     }
 }
 
@@ -989,13 +1201,19 @@ function renderModalContent(item) {
     }
 }
 
-function openModal(item, variants = null) {
+function openModal(item, variants = null, recordingLive = false) {
     els.modalTitle.textContent = item.title || item.filename;
     els.modalVariants.innerHTML = "";
+    els.modalFixPanel.classList.add("hidden");
 
-    if (variants && variants.length >= 1) {
+    const ev = state.selectedEvent;
+    els.modalFixBtn.classList.toggle("hidden", !ev);
+    els.modalProtectedBanner.classList.toggle("hidden", !(ev && ev.is_protected));
+    els.modalDelete.classList.toggle("btn-locked", Boolean(ev && ev.is_protected));
+
+    if ((variants && variants.length >= 1) || recordingLive) {
         els.modalVariants.classList.remove("hidden");
-        variants.forEach((v, idx) => {
+        (variants || []).forEach((v, idx) => {
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = `variant-tab${idx === 0 ? " active" : ""}`;
@@ -1009,6 +1227,15 @@ function openModal(item, variants = null) {
             });
             els.modalVariants.appendChild(btn);
         });
+
+        if (recordingLive) {
+            const recSpan = document.createElement("span");
+            recSpan.className = "variant-recording-pill";
+            recSpan.title = t("visit_recording_hint");
+            recSpan.textContent = t("visit_recording_badge");
+            els.modalVariants.appendChild(recSpan);
+        }
+
         renderModalContent(variants[0].item);
     } else {
         els.modalVariants.classList.add("hidden");
@@ -1019,6 +1246,7 @@ function openModal(item, variants = null) {
 }
 
 function openEventModal(ev) {
+    state.selectedEvent = ev;
     const title = `${speciesName(ev)} · ${formatDate(ev.created_at)}`;
     const variants = [];
     if (ev.video_url && ev.video_file) {
@@ -1045,7 +1273,7 @@ function openEventModal(ev) {
         });
     }
     if (variants.length === 0) return;
-    openModal(variants[0].item, variants);
+    openModal(variants[0].item, variants, isEventCurrentlyRecording(ev));
 }
 
 function closeModal() {
@@ -1053,8 +1281,61 @@ function closeModal() {
     els.modalBody.innerHTML = "";
     els.modalVariants.innerHTML = "";
     els.modalVariants.classList.add("hidden");
+    els.modalFixPanel.classList.add("hidden");
+    els.modalProtectedBanner.classList.add("hidden");
     state.selectedItem = null;
+    state.selectedEvent = null;
 }
+
+els.modalFixBtn.addEventListener("click", async () => {
+    if (!state.selectedEvent) return;
+    const willOpen = els.modalFixPanel.classList.contains("hidden");
+    if (willOpen) {
+        await populateFixSpeciesSelect(state.selectedEvent.species_key);
+        els.modalFixPanel.classList.remove("hidden");
+    } else {
+        els.modalFixPanel.classList.add("hidden");
+    }
+});
+
+els.btnApplySpecies.addEventListener("click", async () => {
+    if (!state.selectedEvent) return;
+    const newSpecies = els.modalSpeciesSelect.value;
+    if (!newSpecies) return;
+
+    els.btnApplySpecies.disabled = true;
+    try {
+        const updatedEv = await apiFetch(`/api/events/${state.selectedEvent.id}/species`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ species_key: newSpecies }),
+        });
+        showToast(t("toast_species_updated", { species: speciesName(updatedEv) }));
+        openEventModal(updatedEv);
+        await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+    } catch (err) {
+        showToast(err.message, true);
+    } finally {
+        els.btnApplySpecies.disabled = false;
+    }
+});
+
+els.btnForceDeleteEvent.addEventListener("click", async () => {
+    if (!state.selectedEvent) return;
+    if (!confirm(t("confirm_false_alarm"))) return;
+
+    els.btnForceDeleteEvent.disabled = true;
+    try {
+        await apiFetch(`/api/events/${state.selectedEvent.id}?force=true`, { method: "DELETE" });
+        closeModal();
+        showToast(t("toast_deleted"));
+        await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
+    } catch (err) {
+        showToast(err.message, true);
+    } finally {
+        els.btnForceDeleteEvent.disabled = false;
+    }
+});
 
 /* BATCH ACTIONS */
 function toggleSelectionModeBtn() {
@@ -1072,6 +1353,12 @@ els.btnSelectionCancel.addEventListener("click", () => exitSelectionMode());
 els.btnBatchDelete.addEventListener("click", async () => {
     const selectedEntries = Array.from(state.selectedMap.values());
     if (selectedEntries.length === 0) return;
+
+    if (selectedEntries.every((e) => e.is_protected)) {
+        showToast(t("toast_all_selected_protected"), true);
+        return;
+    }
+
     if (!confirm(t("confirm_batch_delete", { count: selectedEntries.length }))) return;
 
     const payloadItems = [];
@@ -1093,7 +1380,16 @@ els.btnBatchDelete.addEventListener("click", async () => {
             body: JSON.stringify({ items: payloadItems }),
         });
         exitSelectionMode();
-        showToast(t("toast_batch_deleted", { count: res.deleted }));
+        if (res.skipped_protected > 0) {
+            showToast(
+                t("toast_batch_deleted_with_skipped", {
+                    deleted: res.deleted,
+                    skipped: res.skipped_protected,
+                })
+            );
+        } else {
+            showToast(t("toast_batch_deleted", { count: res.deleted }));
+        }
         await Promise.all([refreshStatus(), refreshMedia(true), refreshEvents(), refreshAlbum()]);
     } catch (err) {
         showToast(err.message, true);
@@ -1107,12 +1403,7 @@ els.btnBatchDownload.addEventListener("click", async () => {
     if (items.length === 0) return;
 
     if (items.length === 1 && (!items[0].all_files || items[0].all_files.length <= 1)) {
-        const link = document.createElement("a");
-        link.href = `${items[0].url}?download=true`;
-        link.download = items[0].filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        await saveMediaToPhone(items[0]);
         exitSelectionMode();
         return;
     }
@@ -1128,10 +1419,13 @@ els.btnBatchDownload.addEventListener("click", async () => {
 
     els.btnBatchDownload.disabled = true;
     try {
+        const isMobile =
+            navigator.maxTouchPoints > 0 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
         const allPhotos =
             downloadFiles.length <= 10 &&
             downloadFiles.every((i) => i.media_type.endsWith("snapshots"));
-        if (allPhotos && navigator.canShare) {
+
+        if (isMobile && allPhotos && navigator.canShare) {
             try {
                 const files = await Promise.all(
                     downloadFiles.map(async (i) => {
@@ -1224,8 +1518,11 @@ els.btnResetFilters.addEventListener("click", () => {
 els.btnSnapshot.addEventListener("click", async () => {
     els.btnSnapshot.disabled = true;
     try {
-        await apiFetch("/api/snapshot", { method: "POST" });
-        showToast(t("toast_snapshot_saved"));
+        const item = await apiFetch("/api/snapshot", { method: "POST" });
+        showToast(t("toast_snapshot_saved"), false, {
+            label: t("toast_save_to_phone_btn"),
+            onClick: () => saveMediaToPhone(item),
+        });
         state.activeTab = "snapshots";
         await Promise.all([refreshMedia(true), refreshStatus()]);
     } catch (err) {
@@ -1242,8 +1539,11 @@ els.btnRecord.addEventListener("click", async () => {
             await apiFetch("/api/record/start", { method: "POST" });
             showToast(t("toast_record_started"));
         } else {
-            await apiFetch("/api/record/stop", { method: "POST" });
-            showToast(t("toast_record_saved"));
+            const item = await apiFetch("/api/record/stop", { method: "POST" });
+            showToast(t("toast_record_saved"), false, {
+                label: t("toast_save_to_phone_btn"),
+                onClick: () => saveMediaToPhone(item),
+            });
             state.activeTab = "recordings";
         }
         await Promise.all([refreshStatus(), refreshMedia(true)]);
@@ -1323,13 +1623,34 @@ els.modalPromote.addEventListener("click", async () => {
 });
 
 els.modalDelete.addEventListener("click", async () => {
+    if (state.selectedEvent) {
+        if (state.selectedEvent.is_protected) {
+            showToast(t("toast_protected_cannot_delete"), true);
+            await populateFixSpeciesSelect(state.selectedEvent.species_key);
+            els.modalFixPanel.classList.remove("hidden");
+            return;
+        }
+        if (!confirm(t("confirm_delete_event", { species: speciesName(state.selectedEvent) }))) {
+            return;
+        }
+        try {
+            await apiFetch(`/api/events/${state.selectedEvent.id}`, { method: "DELETE" });
+            showToast(t("toast_deleted"));
+            closeModal();
+            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+        } catch (err) {
+            showToast(err.message, true);
+        }
+        return;
+    }
+
     if (!state.selectedItem) return;
     if (!confirm(t("confirm_delete", { filename: state.selectedItem.filename }))) return;
     try {
         await apiFetch(state.selectedItem.url, { method: "DELETE" });
         showToast(t("toast_deleted"));
         closeModal();
-        await Promise.all([refreshMedia(true), refreshStatus(), refreshEvents(), refreshAlbum()]);
+        await Promise.all([refreshMedia(true), refreshStatus()]);
     } catch (err) {
         showToast(err.message, true);
     }

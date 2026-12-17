@@ -11,7 +11,7 @@ import httpx
 from PIL import Image, ImageDraw
 
 from birdcam_web.config import settings
-from birdcam_web.storage import MediaItem, enforce_gallery_quota
+from birdcam_web.storage import MediaItem, enforce_gallery_quota, generate_video_thumbnail
 
 _DEMO_FRAME_CACHE: bytes | None = None
 
@@ -36,12 +36,12 @@ def _get_demo_fallback_jpeg() -> bytes:
     draw.polygon([(105, 82), (320, 24), (535, 82)], fill=(126, 88, 56))
 
     # Stylized bird perched on feeder center
-    draw.ellipse([255, 145, 385, 248], fill=(234, 198, 68))  # yellow belly
-    draw.polygon([(235, 195), (275, 165), (280, 228)], fill=(64, 82, 104))  # wing/tail
-    draw.rectangle([314, 152, 332, 246], fill=(20, 24, 32))  # dark breast stripe
-    draw.ellipse([292, 104, 356, 162], fill=(20, 24, 32))  # head cap
-    draw.ellipse([312, 122, 346, 150], fill=(244, 247, 250))  # white cheek
-    draw.polygon([(354, 128), (374, 134), (354, 140)], fill=(45, 52, 64))  # beak
+    draw.ellipse([255, 145, 385, 248], fill=(234, 198, 68))
+    draw.polygon([(235, 195), (275, 165), (280, 228)], fill=(64, 82, 104))
+    draw.rectangle([314, 152, 332, 246], fill=(20, 24, 32))
+    draw.ellipse([292, 104, 356, 162], fill=(20, 24, 32))
+    draw.ellipse([312, 122, 346, 150], fill=(244, 247, 250))
+    draw.polygon([(354, 128), (374, 134), (354, 140)], fill=(45, 52, 64))
     draw.line([(306, 245), (302, 258)], fill=(40, 46, 56), width=3)
     draw.line([(336, 245), (340, 258)], fill=(40, 46, 56), width=3)
 
@@ -56,11 +56,17 @@ class CameraService:
         self._rec_process: asyncio.subprocess.Process | None = None
         self._rec_path: Path | None = None
         self._rec_started_at: datetime | None = None
+        self._event_clip_process: asyncio.subprocess.Process | None = None
+        self._event_clip_path: Path | None = None
         self._auto_clip_lock = asyncio.Lock()
 
     @property
     def is_recording(self) -> bool:
         return self._rec_process is not None and self._rec_process.returncode is None
+
+    @property
+    def is_event_clip_recording(self) -> bool:
+        return self._event_clip_process is not None and self._event_clip_process.returncode is None
 
     async def _is_go2rtc_online(self) -> bool:
         try:
@@ -79,6 +85,7 @@ class CameraService:
             "camera_online": camera_online,
             "go2rtc_online": go2rtc_online,
             "is_recording": self.is_recording,
+            "is_event_recording": self.is_event_clip_recording,
             "recording_filename": (self._rec_path.name if self.is_recording and self._rec_path else None),
             "recording_started_at": (
                 self._rec_started_at.isoformat() if self.is_recording and self._rec_started_at else None
@@ -133,22 +140,97 @@ class CameraService:
         output_path.write_bytes(jpeg_bytes)
         return filename, output_path.stat().st_size
 
+    async def start_event_clip(self, max_duration_sec: int = 75) -> Path | None:
+        """Start dynamic RTSP clip capture immediately when a bird lands."""
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin or not await self._is_go2rtc_online():
+            return None
+
+        async with self._auto_clip_lock:
+            if self.is_event_clip_recording:
+                return self._event_clip_path
+
+            now = datetime.now(tz=UTC)
+            timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:19]
+            filename = f"ev_clip_{timestamp}.mp4"
+            settings.events_recordings_dir.mkdir(parents=True, exist_ok=True)
+            output_path = settings.events_recordings_dir / filename
+
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                "rtsp://127.0.0.1:8554/birdcam",
+                "-t",
+                str(max_duration_sec),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(output_path),
+            ]
+
+            self._event_clip_process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._event_clip_path = output_path
+            return output_path
+
+    async def stop_event_clip(self) -> tuple[str, int] | None:
+        """Gracefully finalize the dynamic event clip after the bird flies away."""
+        async with self._auto_clip_lock:
+            proc = self._event_clip_process
+            output_path = self._event_clip_path
+            if proc is None or output_path is None:
+                return None
+
+            try:
+                if proc.returncode is None:
+                    if proc.stdin is not None:
+                        proc.stdin.write(b"q\n")
+                        await proc.stdin.drain()
+                    await asyncio.wait_for(proc.wait(), timeout=8.0)
+            except (TimeoutError, BrokenPipeError, ConnectionResetError):
+                if proc.returncode is None:
+                    proc.terminate()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+            finally:
+                self._event_clip_process = None
+                self._event_clip_path = None
+
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                output_path.unlink(missing_ok=True)
+                return None
+
+            return output_path.name, output_path.stat().st_size
+
     async def record_event_clip(
         self,
         duration_sec: int = 15,
         demo_frame_bytes: bytes | None = None,
     ) -> tuple[str, int] | None:
+        """Record a fixed-length clip (used for demo simulation)."""
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             return None
 
-        go2rtc_online = await self._is_go2rtc_online()
-        if go2rtc_online and self._auto_clip_lock.locked():
+        if self._auto_clip_lock.locked() or self.is_event_clip_recording:
             return None
+
+        go2rtc_online = await self._is_go2rtc_online()
         if not go2rtc_online and settings.camera_mode != "demo":
             return None
 
         async with self._auto_clip_lock:
+            if self.is_event_clip_recording:
+                return None
+
             now = datetime.now(tz=UTC)
             timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:19]
             filename = f"ev_clip_{timestamp}.mp4"
@@ -228,7 +310,7 @@ class CameraService:
                 output_path.unlink(missing_ok=True)
                 return None
 
-            return filename, output_path.stat().st_size
+            return output_path.name, output_path.stat().st_size
 
     async def start_recording(self) -> dict[str, Any]:
         if self.is_recording:
@@ -326,6 +408,9 @@ class CameraService:
             output_path.unlink(missing_ok=True)
             raise RuntimeError("Recording failed or produced an empty file")
 
+        thumb_path = await asyncio.to_thread(generate_video_thumbnail, output_path)
+        thumb_url = f"/api/media/recordings/{thumb_path.name}" if thumb_path else None
+
         enforce_gallery_quota()
         stat = output_path.stat()
         return MediaItem(
@@ -334,12 +419,15 @@ class CameraService:
             size_bytes=stat.st_size,
             created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
             url=f"/api/media/recordings/{output_path.name}",
+            thumb_url=thumb_url,
         )
 
     async def shutdown(self) -> None:
         if self.is_recording:
             with contextlib.suppress(RuntimeError):
                 await self.stop_recording()
+        if self._event_clip_process is not None:
+            await self.stop_event_clip()
 
 
 camera_service = CameraService()

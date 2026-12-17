@@ -1,4 +1,5 @@
 import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,8 @@ ALLOWED_EXTENSIONS: dict[MediaType, set[str]] = {
     "album": {".jpg", ".jpeg", ".png"},
 }
 
+_FAILED_THUMB_VIDEOS: set[str] = set()
+
 
 @dataclass(slots=True)
 class MediaItem:
@@ -30,6 +33,7 @@ class MediaItem:
     size_bytes: int
     created_at: str
     url: str
+    thumb_url: str | None = None
 
 
 def ensure_storage_dirs() -> None:
@@ -67,6 +71,61 @@ def resolve_media_path(media_type: MediaType, filename: str) -> Path:
     return target
 
 
+def _sidecar_thumb_path(video_path: Path) -> Path:
+    return video_path.parent / f"{video_path.stem}.thumb.jpg"
+
+
+def generate_video_thumbnail(video_path: Path) -> Path | None:
+    if not video_path.is_file() or video_path.stat().st_size < 1024:
+        return None
+
+    thumb_path = _sidecar_thumb_path(video_path)
+    if thumb_path.is_file():
+        return thumb_path
+
+    if video_path.name in _FAILED_THUMB_VIDEOS:
+        return None
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-ss",
+        "00:00:00.150",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=480:-2",
+        "-q:v",
+        "4",
+        str(thumb_path),
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        _FAILED_THUMB_VIDEOS.add(video_path.name)
+        thumb_path.unlink(missing_ok=True)
+        return None
+
+    if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+        return thumb_path
+
+    _FAILED_THUMB_VIDEOS.add(video_path.name)
+    thumb_path.unlink(missing_ok=True)
+    return None
+
+
 def list_media(media_type: Literal["snapshots", "recordings"]) -> list[MediaItem]:
     directory = _get_media_dir(media_type)
     if not directory.exists():
@@ -78,8 +137,19 @@ def list_media(media_type: Literal["snapshots", "recordings"]) -> list[MediaItem
     for path in directory.iterdir():
         if not path.is_file() or path.suffix.lower() not in allowed:
             continue
+        if path.name.endswith(".thumb.jpg"):
+            continue
         stat = path.stat()
         created_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+
+        thumb_url: str | None = None
+        if media_type == "recordings":
+            thumb = _sidecar_thumb_path(path)
+            if not thumb.is_file():
+                generate_video_thumbnail(path)
+            if thumb.is_file():
+                thumb_url = f"/api/media/recordings/{thumb.name}"
+
         items.append(
             (
                 stat.st_mtime,
@@ -89,6 +159,7 @@ def list_media(media_type: Literal["snapshots", "recordings"]) -> list[MediaItem
                     size_bytes=stat.st_size,
                     created_at=created_at,
                     url=f"/api/media/{media_type}/{path.name}",
+                    thumb_url=thumb_url,
                 ),
             )
         )
@@ -105,9 +176,11 @@ def _collect_zone_files(types: tuple[MediaType, ...]) -> list[tuple[float, int, 
             continue
         allowed = ALLOWED_EXTENSIONS[media_type]
         for path in directory.iterdir():
-            if path.is_file() and path.suffix.lower() in allowed:
+            if path.is_file() and path.suffix.lower() in allowed and not path.name.endswith(".thumb.jpg"):
                 stat = path.stat()
-                files.append((stat.st_mtime, stat.st_size, path))
+                sidecar = _sidecar_thumb_path(path)
+                extra = sidecar.stat().st_size if sidecar.is_file() else 0
+                files.append((stat.st_mtime, stat.st_size + extra, path))
     return files
 
 
@@ -136,7 +209,12 @@ def get_storage_stats() -> dict[str, int | float]:
     }
 
 
-def _enforce_zone_quota(types: tuple[MediaType, ...], max_bytes: int) -> list[str]:
+def _enforce_zone_quota(
+    types: tuple[MediaType, ...],
+    max_bytes: int,
+    protected_files: set[str] | None = None,
+) -> list[str]:
+    protected = protected_files or set()
     files = _collect_zone_files(types)
     total_bytes = sum(size for _, size, _ in files)
     if total_bytes <= max_bytes:
@@ -148,8 +226,11 @@ def _enforce_zone_quota(types: tuple[MediaType, ...], max_bytes: int) -> list[st
     for _, size, path in files:
         if total_bytes <= max_bytes:
             break
+        if path.name in protected:
+            continue
         try:
             path.unlink()
+            _sidecar_thumb_path(path).unlink(missing_ok=True)
             total_bytes -= size
             deleted.append(path.name)
         except OSError:
@@ -164,9 +245,9 @@ def enforce_gallery_quota() -> list[str]:
     return _enforce_zone_quota(("snapshots", "recordings"), max_bytes)
 
 
-def enforce_events_quota() -> list[str]:
+def enforce_events_quota(protected_files: set[str] | None = None) -> list[str]:
     max_bytes = int(settings.max_storage_gb * settings.events_quota_ratio * (1024**3))
-    return _enforce_zone_quota(("event_snapshots", "event_recordings"), max_bytes)
+    return _enforce_zone_quota(("event_snapshots", "event_recordings"), max_bytes, protected_files)
 
 
 def promote_event_to_gallery(
@@ -183,7 +264,15 @@ def promote_event_to_gallery(
 
     if not dst_path.exists():
         shutil.copy2(src_path, dst_path)
+        if target_type == "recordings":
+            generate_video_thumbnail(dst_path)
         enforce_gallery_quota()
+
+    thumb_url: str | None = None
+    if target_type == "recordings":
+        thumb = generate_video_thumbnail(dst_path)
+        if thumb is not None:
+            thumb_url = f"/api/media/recordings/{thumb.name}"
 
     stat = dst_path.stat()
     return MediaItem(
@@ -192,6 +281,7 @@ def promote_event_to_gallery(
         size_bytes=stat.st_size,
         created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
         url=f"/api/media/{target_type}/{dst_path.name}",
+        thumb_url=thumb_url,
     )
 
 
@@ -200,6 +290,8 @@ def delete_media(media_type: MediaType, filename: str) -> bool:
     if not path.is_file():
         return False
     path.unlink()
+    _sidecar_thumb_path(path).unlink(missing_ok=True)
+    _FAILED_THUMB_VIDEOS.discard(filename)
     return True
 
 

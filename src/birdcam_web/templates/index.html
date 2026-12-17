@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=8">
+    <link rel="stylesheet" href="/static/style.css?v=9">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -196,6 +196,8 @@
                     </div>
                 </div>
 
+                <div id="todaySummaryCard" class="summary-card"></div>
+
                 <div class="filters-bar">
                     <select id="filterDate" class="filter-select">
                         <option value="">{{ t.all_dates }}</option>
@@ -218,6 +220,14 @@
                     <span id="albumProgress" class="progress-pill"></span>
                 </div>
                 <div id="albumGrid" class="album-grid"></div>
+
+                <div id="undiscoveredSection" class="undiscovered-section hidden">
+                    <div class="subsection-header">
+                        <h3>{{ t.undiscovered_title }}</h3>
+                        <p>{{ t.undiscovered_subtitle }}</p>
+                    </div>
+                    <div id="undiscoveredGrid" class="album-grid undiscovered-grid"></div>
+                </div>
             </section>
 
             <!-- VIEW 4: SHARED GALLERY -->
@@ -235,6 +245,8 @@
                         {{ t.select_btn }}
                     </button>
                 </div>
+
+                <p class="gallery-hint">{{ t.gallery_shared_hint }}</p>
 
                 <div id="mediaGrid" class="media-grid"></div>
             </section>
@@ -300,9 +312,23 @@
                 <span id="modalTitle" class="modal-title"></span>
                 <button id="modalClose" type="button" class="btn btn-ghost">{{ t.close_btn }}</button>
             </div>
+            <div id="modalProtectedBanner" class="modal-protected-banner hidden">{{ t.protected_modal_hint }}</div>
+            <div id="modalFixPanel" class="modal-fix-panel hidden">
+                <label for="modalSpeciesSelect" class="fix-label">{{ t.fix_species_label }}</label>
+                <div class="fix-controls">
+                    <select id="modalSpeciesSelect" class="filter-select"></select>
+                    <button id="btnApplySpecies" type="button" class="btn btn-primary btn-sm">
+                        {{ t.save_species_btn }}
+                    </button>
+                    <button id="btnForceDeleteEvent" type="button" class="btn btn-danger btn-sm">
+                        {{ t.false_alarm_btn }}
+                    </button>
+                </div>
+            </div>
             <div id="modalVariants" class="modal-variants hidden"></div>
             <div class="modal-body" id="modalBody"></div>
             <div class="modal-footer">
+                <button id="modalFixBtn" type="button" class="btn btn-ghost hidden">{{ t.fix_species_btn }}</button>
                 <button id="modalPromote" type="button" class="btn hidden">{{ t.save_to_gallery_btn }}</button>
                 <a id="modalDownload" class="btn btn-primary" download>{{ t.download_btn }}</a>
                 <button id="modalDelete" type="button" class="btn btn-danger">{{ t.delete_btn }}</button>
@@ -310,10 +336,13 @@
         </div>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden">
+        <span id="toastText"></span>
+        <button id="toastAction" type="button" class="toast-action hidden"></button>
+    </div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=8"></script>
+    <script src="/static/app.js?v=9"></script>
 </body>
 
 </html>

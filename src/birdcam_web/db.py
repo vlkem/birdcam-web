@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from birdcam_web.species import get_species_info
+from birdcam_web.species import SPECIES_CATALOG, get_species_info
 
 
 class EventDB:
@@ -61,7 +62,6 @@ class EventDB:
                 );
                 """
             )
-            # Backfill bird_album from existing events if empty
             album_count = conn.execute("SELECT COUNT(*) FROM bird_album").fetchone()[0]
             if album_count == 0:
                 conn.execute(
@@ -94,6 +94,191 @@ class EventDB:
                 if r[key]:
                     names.add(str(r[key]))
         return names
+
+    def get_protected_media_filenames(self) -> set[str]:
+        """Return all 3 media files for the single best reference visit of every species."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT species_key, snapshot_file, clean_snapshot_file, video_file
+                FROM events
+                WHERE species_key IS NOT NULL
+                ORDER BY
+                    (video_file IS NOT NULL) DESC,
+                    (clean_snapshot_file IS NOT NULL) DESC,
+                    (snapshot_file IS NOT NULL) DESC,
+                    COALESCE(confidence, 0) DESC,
+                    id ASC
+                """
+            ).fetchall()
+
+        seen_species: set[str] = set()
+        protected: set[str] = set()
+        for row in rows:
+            sp_key = str(row["species_key"])
+            if sp_key in seen_species:
+                continue
+            seen_species.add(sp_key)
+            for col in ("snapshot_file", "clean_snapshot_file", "video_file"):
+                if row[col]:
+                    protected.add(str(row[col]))
+        return protected
+
+    def is_media_protected_from_manual_delete(self, filename: str) -> bool:
+        """Return True if deleting this file would touch the last remaining visit of a species."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT species_key
+                FROM events
+                WHERE (snapshot_file = ? OR clean_snapshot_file = ? OR video_file = ?)
+                  AND species_key IS NOT NULL
+                """,
+                (filename, filename, filename),
+            ).fetchall()
+            for row in rows:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE species_key = ?",
+                    (row["species_key"],),
+                ).fetchone()[0]
+                if int(cnt) <= 1:
+                    return True
+        return False
+
+    def _species_event_counts(self, conn: sqlite3.Connection) -> dict[str, int]:
+        rows = conn.execute(
+            """
+            SELECT species_key, COUNT(*) AS cnt
+            FROM events
+            WHERE species_key IS NOT NULL
+            GROUP BY species_key
+            """
+        ).fetchall()
+        return {str(r["species_key"]): int(r["cnt"]) for r in rows}
+
+    def _upsert_album_for_species(
+        self,
+        conn: sqlite3.Connection,
+        species_key: str,
+        *,
+        iso_ts: str,
+        conf_val: float,
+        album_dir: Path | None = None,
+        clean_frame_bytes: bytes | None = None,
+        source_photo_path: Path | None = None,
+        increment_visits: bool = True,
+    ) -> None:
+        existing = conn.execute(
+            "SELECT visits_count, best_confidence, cover_file FROM bird_album WHERE species_key = ?",
+            (species_key,),
+        ).fetchone()
+
+        cover_filename = f"{species_key}.jpg"
+        should_update_cover = False
+
+        if album_dir is not None and (clean_frame_bytes is not None or source_photo_path is not None):
+            album_dir.mkdir(parents=True, exist_ok=True)
+            cover_path = album_dir / cover_filename
+            if existing is None or not cover_path.is_file() or conf_val >= float(existing["best_confidence"] or 0.0):
+                if clean_frame_bytes is not None:
+                    cover_path.write_bytes(clean_frame_bytes)
+                    should_update_cover = True
+                elif source_photo_path is not None and source_photo_path.is_file():
+                    shutil.copy2(source_photo_path, cover_path)
+                    should_update_cover = True
+
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO bird_album (
+                    species_key, visits_count, best_confidence,
+                    first_seen, last_seen, cover_file
+                )
+                VALUES (?, 1, ?, ?, ?, ?)
+                """,
+                (
+                    species_key,
+                    conf_val,
+                    iso_ts,
+                    iso_ts,
+                    cover_filename if should_update_cover else None,
+                ),
+            )
+        else:
+            new_best = max(float(existing["best_confidence"] or 0.0), conf_val)
+            new_cover = cover_filename if should_update_cover else existing["cover_file"]
+            add_v = 1 if increment_visits else 0
+            conn.execute(
+                """
+                UPDATE bird_album
+                SET visits_count = visits_count + ?,
+                    best_confidence = ?,
+                    last_seen = MAX(last_seen, ?),
+                    cover_file = ?
+                WHERE species_key = ?
+                """,
+                (add_v, new_best, iso_ts, new_cover, species_key),
+            )
+
+    def _reconcile_album_after_removal(
+        self,
+        conn: sqlite3.Connection,
+        species_key: str,
+        *,
+        events_snapshots_dir: Path | None = None,
+        album_dir: Path | None = None,
+    ) -> None:
+        rem_rows = conn.execute(
+            """
+            SELECT created_at, confidence, clean_snapshot_file, snapshot_file
+            FROM events
+            WHERE species_key = ?
+            ORDER BY COALESCE(confidence, 0) DESC, created_at DESC
+            """,
+            (species_key,),
+        ).fetchall()
+
+        cur = conn.execute(
+            "SELECT visits_count, cover_file FROM bird_album WHERE species_key = ?",
+            (species_key,),
+        ).fetchone()
+        if cur is None:
+            return
+
+        if not rem_rows:
+            if album_dir is not None and cur["cover_file"]:
+                (album_dir / str(cur["cover_file"])).unlink(missing_ok=True)
+            conn.execute("DELETE FROM bird_album WHERE species_key = ?", (species_key,))
+            return
+
+        best_row = rem_rows[0]
+        best_conf = float(best_row["confidence"] or 0.0)
+        first_seen = min(str(r["created_at"]) for r in rem_rows)
+        last_seen = max(str(r["created_at"]) for r in rem_rows)
+        new_visits = max(len(rem_rows), int(cur["visits_count"]) - 1)
+
+        cover_name = cur["cover_file"]
+        if album_dir is not None and events_snapshots_dir is not None:
+            candidate_name = best_row["clean_snapshot_file"] or best_row["snapshot_file"]
+            if candidate_name:
+                src = events_snapshots_dir / str(candidate_name)
+                if src.is_file():
+                    album_dir.mkdir(parents=True, exist_ok=True)
+                    cover_name = f"{species_key}.jpg"
+                    shutil.copy2(src, album_dir / cover_name)
+
+        conn.execute(
+            """
+            UPDATE bird_album
+            SET visits_count = ?,
+                best_confidence = ?,
+                first_seen = ?,
+                last_seen = ?,
+                cover_file = ?
+            WHERE species_key = ?
+            """,
+            (new_visits, best_conf, first_seen, last_seen, cover_name, species_key),
+        )
 
     def add_event(
         self,
@@ -145,100 +330,234 @@ class EventDB:
                     size_bytes,
                 ),
             )
-
             event_id = cursor.lastrowid
 
             if species_key:
-                existing = conn.execute(
-                    "SELECT best_confidence, cover_file FROM bird_album WHERE species_key = ?",
-                    (species_key,),
-                ).fetchone()
+                self._upsert_album_for_species(
+                    conn,
+                    species_key,
+                    iso_ts=iso_ts,
+                    conf_val=conf_val,
+                    album_dir=album_dir,
+                    clean_frame_bytes=clean_frame_bytes,
+                    increment_visits=True,
+                )
 
-                cover_filename = f"{species_key}.jpg"
-                should_update_cover = False
+            counts = self._species_event_counts(conn)
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
 
-                if album_dir is not None and clean_frame_bytes is not None:
-                    album_dir.mkdir(parents=True, exist_ok=True)
-                    cover_path = album_dir / cover_filename
-                    if (
-                        existing is None
-                        or not cover_path.is_file()
-                        or conf_val >= float(existing["best_confidence"] or 0.0)
-                    ):
-                        cover_path.write_bytes(clean_frame_bytes)
-                        should_update_cover = True
-
-                if existing is None:
-                    conn.execute(
-                        """
-                        INSERT INTO bird_album (
-                            species_key, visits_count, best_confidence,
-                            first_seen, last_seen, cover_file
-                        )
-                        VALUES (?, 1, ?, ?, ?, ?)
-                        """,
-                        (
-                            species_key,
-                            conf_val,
-                            iso_ts,
-                            iso_ts,
-                            cover_filename if should_update_cover else None,
-                        ),
-                    )
-                else:
-                    new_best = max(float(existing["best_confidence"] or 0.0), conf_val)
-                    new_cover = cover_filename if should_update_cover else existing["cover_file"]
-                    conn.execute(
-                        """
-                        UPDATE bird_album
-                        SET visits_count = visits_count + 1,
-                            best_confidence = ?,
-                            last_seen = ?,
-                            cover_file = ?
-                        WHERE species_key = ?
-                        """,
-                        (new_best, iso_ts, new_cover, species_key),
-                    )
-
-            row = conn.execute(
-                "SELECT * FROM events WHERE id = ?",
-                (event_id,),
-            ).fetchone()
-
-        return self._format_event_row(row)
+        return self._format_event_row(row, counts)
 
     def update_event_media(
         self,
         event_id: int,
         *,
+        species_key: str | None = None,
         confidence: float | None = None,
         snapshot_file: str | None = None,
         clean_snapshot_file: str | None = None,
         video_file: str | None = None,
         added_bytes: int = 0,
+        events_snapshots_dir: Path | None = None,
+        album_dir: Path | None = None,
+        clean_frame_bytes: bytes | None = None,
     ) -> None:
         with self._connect() as conn:
+            cur_row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if cur_row is None:
+                return
+
+            old_species = cur_row["species_key"]
+            target_species = species_key or old_species
+
             if confidence is not None and snapshot_file is not None:
+                sp_ru = cur_row["species_ru"]
+                sp_en = cur_row["species_en"]
+                if target_species:
+                    info = get_species_info(str(target_species))
+                    sp_ru = info["name_ru"]
+                    sp_en = info["name_en"]
+
                 conn.execute(
                     """
                     UPDATE events
-                    SET confidence = ?,
+                    SET species_key = ?,
+                        species_ru = ?,
+                        species_en = ?,
+                        confidence = ?,
                         snapshot_file = ?,
                         clean_snapshot_file = COALESCE(?, clean_snapshot_file),
-                        size_bytes = size_bytes + ?
+                        size_bytes = MAX(0, size_bytes + ?)
                     WHERE id = ?
                     """,
-                    (confidence, snapshot_file, clean_snapshot_file, added_bytes, event_id),
+                    (
+                        target_species,
+                        sp_ru,
+                        sp_en,
+                        confidence,
+                        snapshot_file,
+                        clean_snapshot_file,
+                        added_bytes,
+                        event_id,
+                    ),
                 )
+
+                if old_species and target_species and old_species != target_species:
+                    self._reconcile_album_after_removal(
+                        conn,
+                        str(old_species),
+                        events_snapshots_dir=events_snapshots_dir,
+                        album_dir=album_dir,
+                    )
+                    self._upsert_album_for_species(
+                        conn,
+                        str(target_species),
+                        iso_ts=str(cur_row["created_at"]),
+                        conf_val=float(confidence),
+                        album_dir=album_dir,
+                        clean_frame_bytes=clean_frame_bytes,
+                        increment_visits=True,
+                    )
+                elif target_species:
+                    self._upsert_album_for_species(
+                        conn,
+                        str(target_species),
+                        iso_ts=str(cur_row["created_at"]),
+                        conf_val=float(confidence),
+                        album_dir=album_dir,
+                        clean_frame_bytes=clean_frame_bytes,
+                        increment_visits=False,
+                    )
+
             if video_file is not None:
                 conn.execute(
                     """
                     UPDATE events
-                    SET video_file = ?, size_bytes = size_bytes + ?
+                    SET video_file = ?, size_bytes = MAX(0, size_bytes + ?)
                     WHERE id = ?
                     """,
                     (video_file, added_bytes, event_id),
                 )
+
+    def get_event_by_id(self, event_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if row is None:
+                return None
+            counts = self._species_event_counts(conn)
+        return self._format_event_row(row, counts)
+
+    def reassign_event_species(
+        self,
+        event_id: int,
+        new_species_key: str,
+        *,
+        new_snapshot_file: str | None = None,
+        size_delta: int = 0,
+        events_snapshots_dir: Path | None = None,
+        album_dir: Path | None = None,
+    ) -> dict[str, Any] | None:
+        info = get_species_info(new_species_key)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if row is None:
+                return None
+
+            old_species = row["species_key"]
+            snap_to_save = new_snapshot_file or row["snapshot_file"]
+            new_conf = float(row["confidence"] or 0.99)
+
+            conn.execute(
+                """
+                UPDATE events
+                SET species_key = ?,
+                    species_ru = ?,
+                    species_en = ?,
+                    snapshot_file = ?,
+                    size_bytes = MAX(0, size_bytes + ?)
+                WHERE id = ?
+                """,
+                (
+                    new_species_key,
+                    info["name_ru"],
+                    info["name_en"],
+                    snap_to_save,
+                    size_delta,
+                    event_id,
+                ),
+            )
+
+            if old_species and old_species != new_species_key:
+                self._reconcile_album_after_removal(
+                    conn,
+                    str(old_species),
+                    events_snapshots_dir=events_snapshots_dir,
+                    album_dir=album_dir,
+                )
+
+            src_photo: Path | None = None
+            if events_snapshots_dir is not None:
+                photo_name = row["clean_snapshot_file"] or snap_to_save
+                if photo_name:
+                    src_photo = events_snapshots_dir / str(photo_name)
+
+            self._upsert_album_for_species(
+                conn,
+                new_species_key,
+                iso_ts=str(row["created_at"]),
+                conf_val=new_conf,
+                album_dir=album_dir,
+                source_photo_path=src_photo,
+                increment_visits=(old_species != new_species_key),
+            )
+
+            counts = self._species_event_counts(conn)
+            updated = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+
+        return self._format_event_row(updated, counts)
+
+    def delete_event_by_id(
+        self,
+        event_id: int,
+        *,
+        force: bool = False,
+        events_snapshots_dir: Path | None = None,
+        album_dir: Path | None = None,
+    ) -> list[tuple[str, str]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if row is None:
+                return []
+
+            sp_key = row["species_key"]
+            if sp_key and not force:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE species_key = ?",
+                    (sp_key,),
+                ).fetchone()[0]
+                if int(cnt) <= 1:
+                    raise PermissionError("Last remaining record of this species is protected")
+
+            files_to_remove: list[tuple[str, str]] = []
+            for snap_col in ("snapshot_file", "clean_snapshot_file"):
+                if row[snap_col]:
+                    files_to_remove.append(("event_snapshots", str(row[snap_col])))
+            if row["video_file"]:
+                vid = str(row["video_file"])
+                mtype = "recordings" if not vid.startswith("ev_") else "event_recordings"
+                files_to_remove.append((mtype, vid))
+
+            conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+
+            if sp_key:
+                self._reconcile_album_after_removal(
+                    conn,
+                    str(sp_key),
+                    events_snapshots_dir=events_snapshots_dir,
+                    album_dir=album_dir,
+                )
+
+        return files_to_remove
 
     def list_events(
         self,
@@ -271,9 +590,10 @@ class EventDB:
             LIMIT ?
         """
         with self._connect() as conn:
+            counts = self._species_event_counts(conn)
             rows = conn.execute(query, params).fetchall()
 
-        return [self._format_event_row(r) for r in rows]
+        return [self._format_event_row(r, counts) for r in rows]
 
     def list_event_dates(self) -> list[str]:
         with self._connect() as conn:
@@ -287,6 +607,68 @@ class EventDB:
                 """
             ).fetchall()
         return [str(r["event_date"]) for r in rows]
+
+    def get_today_summary(self) -> dict[str, Any]:
+        today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_at, species_key, species_ru, species_en
+                FROM events
+                WHERE source = 'auto' AND event_date = ?
+                """,
+                (today_str,),
+            ).fetchall()
+
+        if not rows:
+            return {
+                "date": today_str,
+                "visits_today": 0,
+                "unique_species_today": 0,
+                "peak_hour": None,
+                "top_species_ru": None,
+                "top_species_en": None,
+                "top_species_count": 0,
+            }
+
+        hour_counter: Counter[str] = Counter()
+        species_counter: Counter[str] = Counter()
+        names_map: dict[str, tuple[str, str]] = {}
+
+        for r in rows:
+            ts = str(r["created_at"])
+            if "T" in ts and len(ts.split("T", maxsplit=1)[1]) >= 2:
+                hh = ts.split("T", maxsplit=1)[1][:2]
+                if hh.isdigit():
+                    next_hh = f"{(int(hh) + 1) % 24:02d}"
+                    hour_counter[f"{hh}:00–{next_hh}:00"] += 1
+
+            if r["species_key"]:
+                sk = str(r["species_key"])
+                species_counter[sk] += 1
+                info = get_species_info(sk)
+                names_map[sk] = (
+                    str(r["species_ru"] or info["name_ru"]),
+                    str(r["species_en"] or info["name_en"]),
+                )
+
+        peak_hour = hour_counter.most_common(1)[0][0] if hour_counter else None
+        top_ru: str | None = None
+        top_en: str | None = None
+        top_cnt = 0
+        if species_counter:
+            top_sk, top_cnt = species_counter.most_common(1)[0]
+            top_ru, top_en = names_map[top_sk]
+
+        return {
+            "date": today_str,
+            "visits_today": len(rows),
+            "unique_species_today": len(species_counter),
+            "peak_hour": peak_hour,
+            "top_species_ru": top_ru,
+            "top_species_en": top_en,
+            "top_species_count": top_cnt,
+        }
 
     def get_bird_album(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -313,6 +695,7 @@ class EventDB:
                     "fact_ru": info["fact_ru"],
                     "fact_en": info["fact_en"],
                     "visits_count": int(r["visits_count"]),
+                    "best_confidence": round(float(r["best_confidence"] or 0.0), 2),
                     "first_seen": r["first_seen"],
                     "last_seen": r["last_seen"],
                     "cover_url": f"/api/media/album/{cover}" if cover else None,
@@ -320,11 +703,36 @@ class EventDB:
             )
         return album
 
+    def get_undiscovered_species(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            discovered = {
+                str(r["species_key"])
+                for r in conn.execute("SELECT species_key FROM bird_album WHERE visits_count > 0").fetchall()
+            }
+
+        undiscovered: list[dict[str, Any]] = []
+        for key, info in SPECIES_CATALOG.items():
+            if key in discovered:
+                continue
+            undiscovered.append(
+                {
+                    "species_key": key,
+                    "name_ru": info["name_ru"],
+                    "name_en": info["name_en"],
+                    "diet_ru": info["diet_ru"],
+                    "diet_en": info["diet_en"],
+                    "fact_ru": info["fact_ru"],
+                    "fact_en": info["fact_en"],
+                }
+            )
+        return undiscovered
+
     def unlink_media_file(
         self,
         filename: str,
         *,
         manual_delete: bool = True,
+        events_snapshots_dir: Path | None = None,
         album_dir: Path | None = None,
     ) -> None:
         with self._connect() as conn:
@@ -337,18 +745,9 @@ class EventDB:
                 (filename, filename, filename),
             ).fetchall()
 
-            conn.execute(
-                "UPDATE events SET snapshot_file = NULL WHERE snapshot_file = ?",
-                (filename,),
-            )
-            conn.execute(
-                "UPDATE events SET clean_snapshot_file = NULL WHERE clean_snapshot_file = ?",
-                (filename,),
-            )
-            conn.execute(
-                "UPDATE events SET video_file = NULL WHERE video_file = ?",
-                (filename,),
-            )
+            conn.execute("UPDATE events SET snapshot_file = NULL WHERE snapshot_file = ?", (filename,))
+            conn.execute("UPDATE events SET clean_snapshot_file = NULL WHERE clean_snapshot_file = ?", (filename,))
+            conn.execute("UPDATE events SET video_file = NULL WHERE video_file = ?", (filename,))
 
             for row in affected:
                 rem = conn.execute(
@@ -363,26 +762,12 @@ class EventDB:
                 ):
                     conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
                     if manual_delete and row["species_key"]:
-                        sp_key = str(row["species_key"])
-                        conn.execute(
-                            """
-                            UPDATE bird_album
-                            SET visits_count = MAX(0, visits_count - 1)
-                            WHERE species_key = ?
-                            """,
-                            (sp_key,),
+                        self._reconcile_album_after_removal(
+                            conn,
+                            str(row["species_key"]),
+                            events_snapshots_dir=events_snapshots_dir,
+                            album_dir=album_dir,
                         )
-                        cur = conn.execute(
-                            "SELECT visits_count, cover_file FROM bird_album WHERE species_key = ?",
-                            (sp_key,),
-                        ).fetchone()
-                        if cur and int(cur["visits_count"]) <= 0:
-                            if album_dir and cur["cover_file"]:
-                                (album_dir / str(cur["cover_file"])).unlink(missing_ok=True)
-                            conn.execute(
-                                "DELETE FROM bird_album WHERE species_key = ?",
-                                (sp_key,),
-                            )
 
     def sync_with_disk(
         self,
@@ -461,16 +846,23 @@ class EventDB:
         return [dict(r) for r in rows]
 
     @staticmethod
-    def _format_event_row(row: sqlite3.Row) -> dict[str, Any]:
+    def _format_event_row(
+        row: sqlite3.Row,
+        species_counts: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
         snap = row["snapshot_file"]
-        clean_snap = row["clean_snapshot_file"] if "clean_snapshot_file" in row.keys() else None
+        clean_snap = row["clean_snapshot_file"]
         vid = row["video_file"]
+        sp_key = row["species_key"]
+        sp_count = (species_counts or {}).get(str(sp_key), 1) if sp_key else 0
+        is_protected = bool(sp_key and sp_count <= 1)
+
         return {
             "id": row["id"],
             "created_at": row["created_at"],
             "event_date": row["event_date"],
             "source": row["source"],
-            "species_key": row["species_key"],
+            "species_key": sp_key,
             "species_ru": row["species_ru"],
             "species_en": row["species_en"],
             "confidence": row["confidence"],
@@ -483,4 +875,6 @@ class EventDB:
             if (vid and not vid.startswith("ev_"))
             else (f"/api/media/event_recordings/{vid}" if vid else None),
             "size_bytes": row["size_bytes"],
+            "species_event_count": sp_count,
+            "is_protected": is_protected,
         }

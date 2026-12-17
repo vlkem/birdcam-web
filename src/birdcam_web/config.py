@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     events_quota_ratio: float = 0.70
     default_lang: Literal["en", "ru"] = "en"
 
-    # AI Detection & Anti-Spam Visit Session settings
+    # AI Detection, Dynamic Clip Recording & Anti-Spam Visit Session settings
     ai_enabled: bool = True
     ai_poll_interval_sec: float = 1.0
     ai_confidence_threshold: float = 0.50
@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     ai_session_timeout_sec: float = 45.0
     ai_notify_cooldown_sec: float = 180.0
     ai_auto_clip_sec: int = 15
+    ai_clip_tail_sec: float = 7.0
+    ai_max_clip_sec: int = 75
     gemini_api_key: str = ""
 
     @property

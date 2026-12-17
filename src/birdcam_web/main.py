@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import random
 import tempfile
 import zipfile
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
+import websockets
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -27,6 +29,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from birdcam_web.auth import (
+    _build_token,
     clear_session_cookie,
     is_authenticated,
     set_session_cookie,
@@ -66,6 +69,10 @@ class MediaRef(BaseModel):
 
 class BatchMediaRequest(BaseModel):
     items: list[MediaRef]
+
+
+class ReassignSpeciesRequest(BaseModel):
+    species_key: str
 
 
 class PushKeys(BaseModel):
@@ -192,6 +199,7 @@ async def api_status() -> dict[str, Any]:
         "ai": detector_worker.get_status(),
         "latest_event": recent[0] if recent else None,
         "recent_events": recent,
+        "today_summary": event_db.get_today_summary(),
     }
 
 
@@ -203,6 +211,15 @@ async def api_events(
     return {
         "events": event_db.list_events(event_date=date, species_key=species),
         "dates": event_db.list_event_dates(),
+        "today_summary": event_db.get_today_summary(),
+        "catalog": [
+            {
+                "species_key": key,
+                "name_ru": info["name_ru"],
+                "name_en": info["name_en"],
+            }
+            for key, info in SPECIES_CATALOG.items()
+        ],
     }
 
 
@@ -210,8 +227,104 @@ async def api_events(
 async def api_album() -> dict[str, Any]:
     return {
         "species": event_db.get_bird_album(),
+        "undiscovered": event_db.get_undiscovered_species(),
         "total_catalog": len(SPECIES_CATALOG),
     }
+
+
+@app.post("/api/events/{event_id}/species", dependencies=[Depends(require_auth)])
+async def api_reassign_event_species(
+    event_id: int,
+    payload: ReassignSpeciesRequest,
+    request: Request,
+) -> dict[str, Any]:
+    if payload.species_key not in SPECIES_CATALOG:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unknown species key",
+        )
+
+    existing = event_db.get_event_by_id(event_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    new_snap_file: str | None = None
+    size_delta = 0
+    clean_name = existing.get("clean_snapshot_file")
+    old_snap_name = existing.get("snapshot_file")
+
+    if clean_name:
+        clean_path = settings.events_snapshots_dir / str(clean_name)
+        if clean_path.is_file():
+            clean_bytes = clean_path.read_bytes()
+            conf_val = float(existing.get("confidence") or 0.99)
+            boxes: list[BirdBox] = []
+            if detector_worker.yolo.is_ready:
+                boxes = await asyncio.to_thread(detector_worker.yolo.detect_birds, clean_bytes, 0.25)
+            if not boxes and settings.camera_mode == "demo":
+                boxes = [BirdBox(x1=225, y1=96, x2=405, y2=262, confidence=conf_val)]
+
+            annotated_jpeg = await asyncio.to_thread(
+                draw_detection_overlay,
+                clean_bytes,
+                boxes,
+                payload.species_key,
+                conf_val,
+                get_lang(request),
+            )
+            new_snap_file, new_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
+            old_size = 0
+            if old_snap_name:
+                old_path = settings.events_snapshots_dir / str(old_snap_name)
+                if old_path.is_file():
+                    old_size = old_path.stat().st_size
+            size_delta = new_size - old_size
+
+    updated = event_db.reassign_event_species(
+        event_id,
+        payload.species_key,
+        new_snapshot_file=new_snap_file,
+        size_delta=size_delta,
+        events_snapshots_dir=settings.events_snapshots_dir,
+        album_dir=settings.album_dir,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    if new_snap_file and old_snap_name and old_snap_name != new_snap_file:
+        with contextlib.suppress(ValueError):
+            delete_media("event_snapshots", str(old_snap_name))
+
+    detector_worker.notify_species_reassigned(event_id, payload.species_key)
+    return updated
+
+
+@app.delete("/api/events/{event_id}", dependencies=[Depends(require_auth)])
+async def api_delete_event(event_id: int, force: bool = False) -> dict[str, Any]:
+    existing = event_db.get_event_by_id(event_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    try:
+        removed_files = event_db.delete_event_by_id(
+            event_id,
+            force=force,
+            events_snapshots_dir=settings.events_snapshots_dir,
+            album_dir=settings.album_dir,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    await detector_worker.notify_event_deleted(event_id)
+
+    for media_type, filename in removed_files:
+        with contextlib.suppress(ValueError):
+            delete_media(media_type, filename)  # type: ignore[arg-type]
+
+    return {"status": "deleted", "event_id": event_id}
 
 
 @app.get("/api/push/vapid-public-key", dependencies=[Depends(require_auth)])
@@ -294,12 +407,18 @@ async def api_simulate_event(
         clean_frame_bytes=raw_jpeg,
     )
 
-    for pruned_file in enforce_events_quota():
-        event_db.unlink_media_file(pruned_file, manual_delete=False)
+    protected = event_db.get_protected_media_filenames()
+    for pruned_file in enforce_events_quota(protected):
+        event_db.unlink_media_file(
+            pruned_file,
+            manual_delete=False,
+            events_snapshots_dir=settings.events_snapshots_dir,
+            album_dir=settings.album_dir,
+        )
 
     background_tasks.add_task(push_service.notify_bird_event, event, event_db)
     if status_info["go2rtc_online"]:
-        background_tasks.add_task(detector_worker._record_and_attach_clip, int(event["id"]), 6)
+        background_tasks.add_task(detector_worker.record_fixed_clip_for_event, int(event["id"]), 6)
     return event
 
 
@@ -356,19 +475,32 @@ async def api_promote_to_gallery(payload: MediaRef) -> dict[str, Any]:
 @app.post("/api/media/batch-delete", dependencies=[Depends(require_auth)])
 async def api_batch_delete(payload: BatchMediaRequest) -> dict[str, int]:
     deleted_count = 0
+    skipped_protected = 0
     seen: set[tuple[str, str]] = set()
     for item in payload.items:
         key = (item.media_type, item.filename)
         if key in seen:
             continue
         seen.add(key)
+
+        if item.media_type in ("event_snapshots", "event_recordings") and (
+            event_db.is_media_protected_from_manual_delete(item.filename)
+        ):
+            skipped_protected += 1
+            continue
+
         try:
             if delete_media(item.media_type, item.filename):
                 deleted_count += 1
-            event_db.unlink_media_file(item.filename, manual_delete=True, album_dir=settings.album_dir)
+            event_db.unlink_media_file(
+                item.filename,
+                manual_delete=True,
+                events_snapshots_dir=settings.events_snapshots_dir,
+                album_dir=settings.album_dir,
+            )
         except ValueError:
             continue
-    return {"deleted": deleted_count}
+    return {"deleted": deleted_count, "skipped_protected": skipped_protected}
 
 
 @app.post("/api/media/batch-download", dependencies=[Depends(require_auth)])
@@ -425,7 +557,21 @@ async def api_get_media_file(
 
 
 @app.delete("/api/media/{media_type}/{filename}", dependencies=[Depends(require_auth)])
-async def api_delete_media_file(media_type: MediaType, filename: str) -> dict[str, str]:
+async def api_delete_media_file(
+    media_type: MediaType,
+    filename: str,
+    force: bool = False,
+) -> dict[str, str]:
+    if (
+        not force
+        and media_type in ("event_snapshots", "event_recordings")
+        and event_db.is_media_protected_from_manual_delete(filename)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Last remaining record of this species is protected",
+        )
+
     try:
         deleted = delete_media(media_type, filename)
     except ValueError as exc:
@@ -434,7 +580,12 @@ async def api_delete_media_file(media_type: MediaType, filename: str) -> dict[st
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
-    event_db.unlink_media_file(filename, manual_delete=True, album_dir=settings.album_dir)
+    event_db.unlink_media_file(
+        filename,
+        manual_delete=True,
+        events_snapshots_dir=settings.events_snapshots_dir,
+        album_dir=settings.album_dir,
+    )
     return {"status": "deleted", "filename": filename}
 
 
@@ -465,19 +616,11 @@ async def api_webrtc(request: Request) -> Response:
 @app.websocket("/api/ws")
 async def api_ws_stream(websocket: WebSocket) -> None:
     cookie_token = websocket.cookies.get("birdcam_session")
-    if not cookie_token:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return
-
-    from birdcam_web.auth import _build_token
-
-    if cookie_token != _build_token(settings.app_password):
+    if not cookie_token or cookie_token != _build_token(settings.app_password):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
     await websocket.accept()
-
-    import websockets
 
     ws_target = settings.go2rtc_url.replace("http://", "ws://").replace("https://", "wss://")
     target_url = f"{ws_target}/api/ws?src=birdcam"
@@ -486,7 +629,7 @@ async def api_ws_stream(websocket: WebSocket) -> None:
         async with websockets.connect(target_url) as upstream:
 
             async def client_to_upstream() -> None:
-                try:
+                with contextlib.suppress(WebSocketDisconnect):
                     while True:
                         msg = await websocket.receive()
                         if msg["type"] == "websocket.disconnect":
@@ -495,18 +638,14 @@ async def api_ws_stream(websocket: WebSocket) -> None:
                             await upstream.send(msg["text"])
                         elif "bytes" in msg and msg["bytes"] is not None:
                             await upstream.send(msg["bytes"])
-                except WebSocketDisconnect:
-                    pass
 
             async def upstream_to_client() -> None:
-                try:
+                with contextlib.suppress(Exception):
                     async for message in upstream:
                         if isinstance(message, bytes):
                             await websocket.send_bytes(message)
                         else:
                             await websocket.send_text(message)
-                except Exception:
-                    pass
 
             tasks = [
                 asyncio.create_task(client_to_upstream()),
@@ -518,7 +657,5 @@ async def api_ws_stream(websocket: WebSocket) -> None:
     except Exception:
         pass
     finally:
-        try:
+        with contextlib.suppress(Exception):
             await websocket.close()
-        except Exception:
-            pass
