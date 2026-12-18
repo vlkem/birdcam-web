@@ -3,9 +3,11 @@ import contextlib
 import io
 import shutil
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image, ImageDraw
@@ -59,6 +61,7 @@ class CameraService:
         self._event_clip_process: asyncio.subprocess.Process | None = None
         self._event_clip_path: Path | None = None
         self._auto_clip_lock = asyncio.Lock()
+        self._cam_probe_cache: tuple[float, bool] | None = None
 
     @property
     def is_recording(self) -> bool:
@@ -76,9 +79,45 @@ class CameraService:
         except httpx.HTTPError:
             return False
 
+    def _get_camera_endpoint(self) -> tuple[str, int] | None:
+        raw = settings.camera_rtsp_url.strip()
+        if not raw:
+            return None
+        raw = raw.removeprefix("ffmpeg:")
+        raw = raw.split("#", 1)[0]
+        parsed = urlsplit(raw)
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, parsed.port or 554
+
+    async def is_camera_reachable(self, force: bool = False) -> bool:
+        if settings.camera_mode == "demo":
+            return True
+        now = time.monotonic()
+        if not force and self._cam_probe_cache is not None and (now - self._cam_probe_cache[0]) < 2.0:
+            return self._cam_probe_cache[1]
+        endpoint = self._get_camera_endpoint()
+        if endpoint is None:
+            return False
+        host, port = endpoint
+        reachable = False
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.0)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            reachable = True
+        except (OSError, TimeoutError):
+            reachable = False
+        self._cam_probe_cache = (time.monotonic(), reachable)
+        return reachable
+
     async def get_status(self) -> dict[str, Any]:
         go2rtc_online = await self._is_go2rtc_online()
-        camera_online = True if settings.camera_mode == "demo" else go2rtc_online
+        if settings.camera_mode == "demo":
+            camera_online = True
+        else:
+            camera_online = go2rtc_online and await self.is_camera_reachable()
 
         return {
             "mode": settings.camera_mode,
@@ -95,7 +134,7 @@ class CameraService:
     async def capture_frame_bytes(self) -> bytes:
         image_bytes: bytes | None = None
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.get(
                     f"{settings.go2rtc_url}/api/frame.jpeg",
                     params={"src": "birdcam"},

@@ -53,6 +53,8 @@ class BirdDetectorWorker:
         self._session: ActiveVisitSession | None = None
         self._consecutive_hits: int = 0
         self._last_push_by_species: dict[str, float] = {}
+        self._awake_idle_since: float | None = None
+        self._sleep_cooldown_until: float = 0.0
 
     def start(self) -> None:
         if not settings.ai_enabled or self._task is not None:
@@ -118,7 +120,16 @@ class BirdDetectorWorker:
         while True:
             try:
                 status = await camera_service.get_status()
-                if not status["go2rtc_online"]:
+                if not status["go2rtc_online"] or not status["camera_online"]:
+                    self._consecutive_hits = 0
+                    self._awake_idle_since = None
+                    self._sleep_cooldown_until = 0.0
+                    await self._check_session_timers()
+                    await asyncio.sleep(2.0)
+                    continue
+
+                now_mono = time.monotonic()
+                if now_mono < self._sleep_cooldown_until and self._session is None:
                     await self._check_session_timers()
                     await asyncio.sleep(5.0)
                     continue
@@ -131,14 +142,24 @@ class BirdDetectorWorker:
                 )
 
                 if boxes:
+                    self._awake_idle_since = None
                     await self._handle_detection(frame_bytes, boxes)
                 else:
                     self._consecutive_hits = 0
                     await self._check_session_timers()
+                    if self._session is None and settings.camera_mode == "rtsp":
+                        if self._awake_idle_since is None:
+                            self._awake_idle_since = time.monotonic()
+                        elif (time.monotonic() - self._awake_idle_since) >= 25.0:
+                            self._sleep_cooldown_until = time.monotonic() + 60.0
+                            self._awake_idle_since = None
+                            logger.info("No birds for 25s; pausing polling for 60s so battery camera can sleep")
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._consecutive_hits = 0
+                await self._check_session_timers()
                 logger.debug("Detector loop skipped frame: %s", exc)
 
             await asyncio.sleep(settings.ai_poll_interval_sec)
