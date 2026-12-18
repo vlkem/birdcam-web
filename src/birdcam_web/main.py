@@ -1,11 +1,14 @@
 import asyncio
 import contextlib
 import random
+import shutil
+import subprocess
 import tempfile
 import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -53,7 +56,7 @@ from birdcam_web.storage import (
     promote_event_to_gallery,
     resolve_media_path,
 )
-from birdcam_web.vision import BirdBox, draw_detection_overlay
+from birdcam_web.vision import BirdBox, classify_bird_crop, draw_detection_overlay
 
 BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
@@ -470,6 +473,189 @@ async def api_promote_to_gallery(payload: MediaRef) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return asdict(item)
+
+
+def _extract_video_frames(video_path: Path, max_frames: int = 12) -> list[bytes]:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg is not installed")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(video_path),
+                "-vf",
+                "fps=1",
+                "-frames:v",
+                str(max_frames),
+                "-q:v",
+                "3",
+                str(tmp_path / "frame_%03d.jpg"),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        files = sorted(tmp_path.glob("frame_*.jpg"))
+        if not files:
+            fallback = tmp_path / "frame_001.jpg"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    str(fallback),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+            if fallback.is_file():
+                files = [fallback]
+        return [p.read_bytes() for p in files if p.stat().st_size > 0]
+
+
+def _detect_best_bird_frame(
+    frames: list[bytes],
+    threshold: float,
+) -> tuple[bytes, list[BirdBox], BirdBox] | None:
+    best_frame: bytes | None = None
+    best_boxes: list[BirdBox] = []
+    best_primary: BirdBox | None = None
+    best_quality = -1.0
+
+    for frame in frames:
+        boxes = detector_worker.yolo.detect_birds(frame, threshold)
+        if not boxes:
+            continue
+        primary = max(boxes, key=lambda b: b.confidence * (max(b.area, 1) ** 0.15))
+        quality = primary.confidence * (max(primary.area, 1) ** 0.15)
+        if quality > best_quality:
+            best_quality = quality
+            best_frame = frame
+            best_boxes = boxes
+            best_primary = primary
+
+    if best_frame is None or best_primary is None:
+        return None
+    return best_frame, best_boxes, best_primary
+
+
+@app.post("/api/media/recognize", dependencies=[Depends(require_auth)])
+async def api_recognize_gallery_media(
+    request: Request,
+    payload: MediaRef,
+) -> dict[str, Any]:
+    if payload.media_type not in ("snapshots", "recordings"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only gallery snapshots and recordings can be recognized",
+        )
+    if not detector_worker.yolo.is_ready:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI detection model is not loaded",
+        )
+
+    try:
+        media_path = resolve_media_path(payload.media_type, payload.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not media_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file not found")
+
+    if payload.media_type == "snapshots":
+        frames = [await asyncio.to_thread(media_path.read_bytes)]
+    else:
+        try:
+            frames = await asyncio.to_thread(_extract_video_frames, media_path, 12)
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+
+    if not frames:
+        return {"detected": False, "event": None}
+
+    threshold = min(settings.ai_confidence_threshold, 0.20)
+    found = await asyncio.to_thread(_detect_best_bird_frame, frames, threshold)
+    if found is None:
+        return {"detected": False, "event": None}
+
+    best_jpeg, boxes, primary_box = found
+    lang = get_lang(request)
+
+    species_key, confidence = await asyncio.to_thread(
+        classify_bird_crop,
+        best_jpeg,
+        primary_box,
+        settings.gemini_api_key,
+    )
+    annotated_jpeg = await asyncio.to_thread(
+        draw_detection_overlay,
+        best_jpeg,
+        boxes,
+        species_key,
+        confidence,
+        lang,
+    )
+
+    snap_name, snap_size = camera_service.save_event_snapshot(annotated_jpeg, prefix="ev_ai")
+    clean_name, clean_size = camera_service.save_event_snapshot(best_jpeg, prefix="ev_clean")
+
+    clip_name: str | None = None
+    clip_size = 0
+    if payload.media_type == "recordings":
+        settings.events_recordings_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S_%f")[:19]
+        clip_name = f"ev_clip_{ts}.mp4"
+        clip_dst = settings.events_recordings_dir / clip_name
+        await asyncio.to_thread(shutil.copy2, media_path, clip_dst)
+        clip_size = clip_dst.stat().st_size
+
+    captured_at = datetime.fromtimestamp(media_path.stat().st_mtime).astimezone()
+    event = event_db.add_event(
+        source="manual",
+        species_key=species_key,
+        confidence=round(confidence, 2),
+        snapshot_file=snap_name,
+        clean_snapshot_file=clean_name,
+        video_file=clip_name,
+        size_bytes=snap_size + clean_size + clip_size,
+        album_dir=settings.album_dir,
+        clean_frame_bytes=best_jpeg,
+        created_at=captured_at,
+    )
+
+    if event.get("snapshot_file") and not event.get("snapshot_url"):
+        event["snapshot_url"] = f"/api/media/event_snapshots/{event['snapshot_file']}"
+    if event.get("clean_snapshot_file") and not event.get("clean_snapshot_url"):
+        event["clean_snapshot_url"] = f"/api/media/event_snapshots/{event['clean_snapshot_file']}"
+    if event.get("video_file") and not event.get("video_url"):
+        event["video_url"] = f"/api/media/event_recordings/{event['video_file']}"
+
+    protected = event_db.get_protected_media_filenames()
+    for pruned_file in enforce_events_quota(protected):
+        event_db.unlink_media_file(
+            pruned_file,
+            manual_delete=False,
+            events_snapshots_dir=settings.events_snapshots_dir,
+            album_dir=settings.album_dir,
+        )
+
+    return {"detected": True, "event": event}
 
 
 @app.post("/api/media/batch-delete", dependencies=[Depends(require_auth)])

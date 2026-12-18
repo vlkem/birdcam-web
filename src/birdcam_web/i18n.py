@@ -129,6 +129,10 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "gallery_item_recording": "Live Recording",
         "gallery_item_fav_photo": "⭐ Saved Event Photo",
         "gallery_item_fav_video": "⭐ Saved Visit Video",
+        "recognize_bird_btn": "🔍 Recognize bird",
+        "recognizing_bird_btn": "⏳ Analyzing...",
+        "toast_bird_recognized": "Recognized: {species}! Added to Events & Album",
+        "toast_no_bird_found": "No bird detected on this media",
         "date_locale": "en-US",
     },
     "ru": {
@@ -252,6 +256,10 @@ TRANSLATIONS: dict[Lang, dict[str, str]] = {
         "gallery_item_recording": "Запись эфира",
         "gallery_item_fav_photo": "⭐ Фото из событий",
         "gallery_item_fav_video": "⭐ Видео прилёта",
+        "recognize_bird_btn": "🔍 Распознать птицу",
+        "recognizing_bird_btn": "⏳ Распознаю...",
+        "toast_bird_recognized": "Распознано: {species}! Добавлено в События и Альбом",
+        "toast_no_bird_found": "Птица на этом файле не обнаружена",
         "date_locale": "ru-RU",
     },
 }

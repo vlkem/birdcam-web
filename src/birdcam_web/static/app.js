@@ -114,6 +114,7 @@ const els = {
     modalBody: document.getElementById("modalBody"),
     modalFixBtn: document.getElementById("modalFixBtn"),
     modalPromote: document.getElementById("modalPromote"),
+    modalRecognize: document.getElementById("modalRecognize"),
     modalDownload: document.getElementById("modalDownload"),
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
@@ -1188,7 +1189,14 @@ function renderModalContent(item) {
 
     const isEventMedia =
         item.media_type === "event_snapshots" || item.media_type === "event_recordings";
+    const isGalleryMedia =
+        item.media_type === "snapshots" || item.media_type === "recordings";
     els.modalPromote.classList.toggle("hidden", !isEventMedia);
+    if (els.modalRecognize) {
+        els.modalRecognize.classList.toggle("hidden", !isGalleryMedia);
+        els.modalRecognize.disabled = false;
+        els.modalRecognize.textContent = t("recognize_bird_btn");
+    }
 
     if (item.media_type.endsWith("snapshots")) {
         const img = document.createElement("img");
@@ -1340,6 +1348,41 @@ els.btnForceDeleteEvent.addEventListener("click", async () => {
         els.btnForceDeleteEvent.disabled = false;
     }
 });
+
+if (els.modalRecognize) {
+    els.modalRecognize.addEventListener("click", async () => {
+        const item = state.selectedItem;
+        if (!item || (item.media_type !== "snapshots" && item.media_type !== "recordings")) return;
+
+        els.modalRecognize.disabled = true;
+        els.modalRecognize.textContent = t("recognizing_bird_btn");
+        try {
+            const res = await apiFetch("/api/media/recognize", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    media_type: item.media_type,
+                    filename: item.filename,
+                }),
+            });
+            if (!res.detected || !res.event) {
+                showToast(t("toast_no_bird_found"), true);
+                return;
+            }
+            showToast(t("toast_bird_recognized", { species: speciesName(res.event) }));
+            openEventModal(res.event);
+            const aiTab = els.modalVariants.querySelector(".variant-tab:last-of-type");
+            if (aiTab) aiTab.click();
+            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+        } catch (err) {
+            showToast(err.message, true);
+        } finally {
+            els.modalRecognize.disabled = false;
+            els.modalRecognize.textContent = t("recognize_bird_btn");
+        }
+    });
+}
+
 
 /* BATCH ACTIONS */
 function toggleSelectionModeBtn() {

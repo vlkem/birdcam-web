@@ -330,6 +330,8 @@
             <div class="modal-footer">
                 <button id="modalFixBtn" type="button" class="btn btn-ghost hidden">{{ t.fix_species_btn }}</button>
                 <button id="modalPromote" type="button" class="btn hidden">{{ t.save_to_gallery_btn }}</button>
+                <button id="modalRecognize" type="button" class="btn btn-primary hidden">{{ t.recognize_bird_btn
+                    }}</button>
                 <a id="modalDownload" class="btn btn-primary" download>{{ t.download_btn }}</a>
                 <button id="modalDelete" type="button" class="btn btn-danger">{{ t.delete_btn }}</button>
             </div>
@@ -342,7 +344,7 @@
     </div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=9"></script>
+    <script src="/static/app.js?v=10"></script>
 </body>
 
 </html>
