@@ -71,13 +71,28 @@ class CameraService:
     def is_event_clip_recording(self) -> bool:
         return self._event_clip_process is not None and self._event_clip_process.returncode is None
 
-    async def _is_go2rtc_online(self) -> bool:
+    async def _get_go2rtc_state(self) -> tuple[bool, bool]:
+        """Return (go2rtc_online, has_active_stream_producer)."""
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 response = await client.get(f"{settings.go2rtc_url}/api/streams")
-                return response.status_code == 200
-        except httpx.HTTPError:
-            return False
+                if response.status_code != 200:
+                    return False, False
+                data = response.json()
+                stream = data.get("birdcam") or {}
+                producers = stream.get("producers") or []
+                active = any(
+                    isinstance(p, dict)
+                    and (bool(p.get("medias")) or bool(p.get("receivers")) or (p.get("bytes_recv") or 0) > 0)
+                    for p in producers
+                )
+                return True, active
+        except (httpx.HTTPError, ValueError):
+            return False, False
+
+    async def _is_go2rtc_online(self) -> bool:
+        go2rtc_online, _ = await self._get_go2rtc_state()
+        return go2rtc_online
 
     def _get_camera_endpoint(self) -> tuple[str, int] | None:
         raw = settings.camera_rtsp_url.strip()
@@ -102,7 +117,7 @@ class CameraService:
         host, port = endpoint
         reachable = False
         try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.0)
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=2.0)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -113,9 +128,12 @@ class CameraService:
         return reachable
 
     async def get_status(self) -> dict[str, Any]:
-        go2rtc_online = await self._is_go2rtc_online()
+        go2rtc_online, stream_active = await self._get_go2rtc_state()
         if settings.camera_mode == "demo":
             camera_online = True
+        elif stream_active:
+            camera_online = True
+            self._cam_probe_cache = (time.monotonic(), True)
         else:
             camera_online = go2rtc_online and await self.is_camera_reachable()
 
