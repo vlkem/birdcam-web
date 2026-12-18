@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=9">
+    <link rel="stylesheet" href="/static/style.css?v=11">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -338,13 +338,30 @@
         </div>
     </div>
 
+    <div id="speciesModal" class="modal hidden">
+        <div class="modal-content passport-modal-content">
+            <div class="modal-header">
+                <div class="passport-title-wrap">
+                    <span id="speciesModalTitle" class="modal-title"></span>
+                    <span id="speciesModalSubtitle" class="passport-subtitle"></span>
+                </div>
+                <button id="speciesModalClose" type="button" class="btn btn-ghost">{{ t.close_btn }}</button>
+            </div>
+            <div id="speciesModalBody" class="passport-modal-body"></div>
+            <div id="speciesModalFooter" class="modal-footer hidden">
+                <button id="speciesModalEventsBtn" type="button" class="btn btn-primary">{{ t.view_visits_btn
+                    }}</button>
+            </div>
+        </div>
+    </div>
+
     <div id="toast" class="toast hidden">
         <span id="toastText"></span>
         <button id="toastAction" type="button" class="toast-action hidden"></button>
     </div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=10"></script>
+    <script src="/static/app.js?v=11"></script>
 </body>
 
 </html>

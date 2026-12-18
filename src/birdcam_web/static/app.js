@@ -42,6 +42,7 @@ const state = {
     wasMutedBeforeTalk: true,
     selectedItem: null,
     selectedEvent: null,
+    selectedPassportSpecies: null,
     ws: null,
     mediaSource: null,
     streamConnected: false,
@@ -119,6 +120,13 @@ const els = {
     modalDelete: document.getElementById("modalDelete"),
     modalClose: document.getElementById("modalClose"),
     modalVariants: document.getElementById("modalVariants"),
+    speciesModal: document.getElementById("speciesModal"),
+    speciesModalTitle: document.getElementById("speciesModalTitle"),
+    speciesModalSubtitle: document.getElementById("speciesModalSubtitle"),
+    speciesModalClose: document.getElementById("speciesModalClose"),
+    speciesModalBody: document.getElementById("speciesModalBody"),
+    speciesModalFooter: document.getElementById("speciesModalFooter"),
+    speciesModalEventsBtn: document.getElementById("speciesModalEventsBtn"),
     toast: document.getElementById("toast"),
     toastText: document.getElementById("toastText"),
     toastAction: document.getElementById("toastAction"),
@@ -204,6 +212,10 @@ function formatDate(iso) {
 
 function speciesName(item) {
     return (isRu ? item.species_ru || item.name_ru : item.species_en || item.name_en) || "Bird";
+}
+
+function speciesSecondaryName(item) {
+    return (isRu ? item.species_en || item.name_en : item.species_ru || item.name_ru) || "";
 }
 
 function friendlyGalleryTitle(item) {
@@ -297,6 +309,10 @@ window.addEventListener("popstate", () => {
         ignoringNextPopState = false;
         return;
     }
+    if (els.speciesModal && !els.speciesModal.classList.contains("hidden")) {
+        closeSpeciesModal();
+        return;
+    }
     if (!els.modal.classList.contains("hidden")) {
         closeModal();
         return;
@@ -309,7 +325,9 @@ window.addEventListener("popstate", () => {
 
 document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!els.modal.classList.contains("hidden")) {
+    if (els.speciesModal && !els.speciesModal.classList.contains("hidden")) {
+        closeSpeciesModal();
+    } else if (!els.modal.classList.contains("hidden")) {
         closeModal();
     } else if (state.selectionMode) {
         exitSelectionMode();
@@ -728,6 +746,7 @@ function renderRecentVisitors(recent) {
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
         const thumbSrc = ev.snapshot_url || ev.clean_snapshot_url;
         const recNow = isEventCurrentlyRecording(ev);
+        const isManual = ev.source === "manual";
 
         row.innerHTML = `
             <div class="recent-item-left">
@@ -736,6 +755,7 @@ function renderRecentVisitors(recent) {
                 </div>
                 <span class="recent-title">${speciesName(ev)}</span>
                 ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+                ${isManual ? `<span class="manual-pill">${t("manual_badge")}</span>` : ""}
                 ${ev.is_protected ? `<span class="protected-pill">${t("protected_badge")}</span>` : ""}
                 ${recNow ? `<span class="rec-pill">${t("visit_recording_badge")}</span>` : ""}
             </div>
@@ -911,6 +931,7 @@ function renderEvents() {
 
         const pct = ev.confidence ? Math.round(ev.confidence * 100) : null;
         const recNow = isEventCurrentlyRecording(ev);
+        const isManual = ev.source === "manual";
 
         const info = document.createElement("div");
         info.className = "event-info";
@@ -918,6 +939,7 @@ function renderEvents() {
             <div class="event-title-row">
                 <span class="event-species">${speciesName(ev)}</span>
                 ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+                ${isManual ? `<span class="manual-pill">${t("manual_badge")}</span>` : ""}
                 ${ev.is_protected ? `<span class="protected-pill">${t("protected_badge")}</span>` : ""}
                 ${recNow ? `<span class="rec-pill">${t("visit_recording_badge")}</span>` : ""}
             </div>
@@ -948,7 +970,8 @@ async function refreshEvents() {
         const params = new URLSearchParams();
         if (state.filterDate) params.set("date", state.filterDate);
         if (state.filterSpecies) params.set("species", state.filterSpecies);
-        const qs = params.toString() ? `?${params.toString()}` : "";
+        params.set("limit", "150");
+        const qs = `?${params.toString()}`;
 
         const [eventsData, albumData] = await Promise.all([
             apiFetch(`/api/events${qs}`),
@@ -971,12 +994,133 @@ async function refreshEvents() {
     }
 }
 
-/* BIRD ALBUM + UNDISCOVERED SILHOUETTES */
+/* BIRD ALBUM + UNDISCOVERED SILHOUETTES + SPECIES PASSPORT */
 const SILHOUETTE_SVG = `
 <svg class="bird-silhouette" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
     <path d="M21.5 7.2l-2.1-.6c-.5-2.3-2.5-4.1-5-4.1-2.8 0-5.1 2.2-5.2 5L3.3 15c-.5.6-.1 1.5.7 1.5h4.3l-1.5 3.8c-.2.5.2 1 .7 1 .3 0 .6-.2.7-.5L10 17h2.2l-.9 3.1c-.1.5.2 1 .7 1 .3 0 .6-.2.7-.5l1.2-3.7c3.3-.6 5.7-3.5 5.7-6.9 0-.6-.1-1.2-.2-1.7l2.1-.6c.4-.1.4-.4 0-.5z"/>
 </svg>
 `;
+
+function closeSpeciesModal() {
+    if (!els.speciesModal) return;
+    els.speciesModal.classList.add("hidden");
+    els.speciesModalBody.innerHTML = "";
+    els.speciesModalFooter.classList.add("hidden");
+    state.selectedPassportSpecies = null;
+}
+
+async function openSpeciesPassport(sp, isDiscovered) {
+    if (!els.speciesModal) return;
+    state.selectedPassportSpecies = sp.species_key;
+    els.speciesModalTitle.textContent = speciesName(sp);
+    els.speciesModalSubtitle.textContent = speciesSecondaryName(sp);
+    els.speciesModalBody.innerHTML = "";
+
+    const diet = isRu ? sp.diet_ru : sp.diet_en;
+    const fact = isRu ? sp.fact_ru : sp.fact_en;
+
+    const hero = document.createElement("div");
+    hero.className = `passport-hero${isDiscovered ? "" : " is-undiscovered"}`;
+    if (isDiscovered && sp.cover_url) {
+        const img = document.createElement("img");
+        img.src = sp.cover_url;
+        img.alt = speciesName(sp);
+        hero.appendChild(img);
+    } else {
+        hero.innerHTML = SILHOUETTE_SVG;
+    }
+
+    const badge = document.createElement("span");
+    badge.className = `passport-status-badge${isDiscovered ? " discovered" : ""}`;
+    badge.textContent = isDiscovered ? t("passport_discovered_badge") : t("undiscovered_badge");
+    hero.appendChild(badge);
+    els.speciesModalBody.appendChild(hero);
+
+    if (isDiscovered) {
+        const bestPct = sp.best_confidence ? `${Math.round(sp.best_confidence * 100)}%` : "—";
+        const stats = document.createElement("div");
+        stats.className = "passport-stats-grid";
+        stats.innerHTML = `
+            <div class="passport-stat-card">
+                <div class="passport-stat-val">${sp.visits_count}</div>
+                <div class="passport-stat-lbl">${t("passport_visits")}</div>
+            </div>
+            <div class="passport-stat-card">
+                <div class="passport-stat-val">${bestPct}</div>
+                <div class="passport-stat-lbl">${t("passport_best_ai")}</div>
+            </div>
+            <div class="passport-stat-card">
+                <div class="passport-stat-val">${formatDate(sp.first_seen)}</div>
+                <div class="passport-stat-lbl">${t("first_seen_label")}</div>
+            </div>
+            <div class="passport-stat-card">
+                <div class="passport-stat-val">${formatDate(sp.last_seen)}</div>
+                <div class="passport-stat-lbl">${t("last_seen_label")}</div>
+            </div>
+        `;
+        els.speciesModalBody.appendChild(stats);
+    } else {
+        const hint = document.createElement("div");
+        hint.className = "passport-hint-box";
+        hint.textContent = t("passport_undiscovered_hint");
+        els.speciesModalBody.appendChild(hint);
+    }
+
+    const factsBox = document.createElement("div");
+    factsBox.className = "passport-facts";
+    factsBox.innerHTML = `
+        <div><strong>${isDiscovered ? t("diet_label") : t("attract_tip_label")}:</strong> ${diet}</div>
+        <div><strong>${t("fact_label")}:</strong> ${fact}</div>
+    `;
+    els.speciesModalBody.appendChild(factsBox);
+
+    if (isDiscovered) {
+        els.speciesModalFooter.classList.remove("hidden");
+        const recentWrap = document.createElement("div");
+        recentWrap.className = "passport-recent-wrap";
+        recentWrap.innerHTML = `<div class="passport-recent-heading">${t("passport_recent_title")}</div>`;
+
+        const shotsGrid = document.createElement("div");
+        shotsGrid.className = "passport-shots-grid";
+        recentWrap.appendChild(shotsGrid);
+        els.speciesModalBody.appendChild(recentWrap);
+
+        els.speciesModal.classList.remove("hidden");
+
+        try {
+            const evData = await apiFetch(
+                `/api/events?species=${encodeURIComponent(sp.species_key)}&limit=6`
+            );
+            const items = evData.events || [];
+            if (items.length === 0) {
+                shotsGrid.innerHTML = `<div class="passport-recent-empty">${t("passport_recent_empty")}</div>`;
+            } else {
+                for (const ev of items) {
+                    const shot = document.createElement("button");
+                    shot.type = "button";
+                    shot.className = "passport-shot";
+                    const thumb = ev.clean_snapshot_url || ev.snapshot_url;
+                    const hasVideo = Boolean(ev.video_url && ev.video_file);
+                    shot.innerHTML = `
+                        ${thumb ? `<img src="${thumb}" alt="${speciesName(ev)}" loading="lazy">` : `<span class="passport-shot-fallback">🐦</span>`}
+                        ${hasVideo ? `<span class="passport-shot-play">▶</span>` : ""}
+                        <span class="passport-shot-caption">${formatDate(ev.created_at)}</span>
+                    `;
+                    shot.addEventListener("click", () => {
+                        closeSpeciesModal();
+                        openEventModal(ev);
+                    });
+                    shotsGrid.appendChild(shot);
+                }
+            }
+        } catch {
+            // ignore
+        }
+    } else {
+        els.speciesModalFooter.classList.add("hidden");
+        els.speciesModal.classList.remove("hidden");
+    }
+}
 
 function renderAlbum() {
     els.albumProgress.textContent = t("album_progress", {
@@ -1017,12 +1161,14 @@ function renderAlbum() {
                 </div>
             `;
 
-            card.querySelector(".album-jump-btn").addEventListener("click", () => {
+            card.querySelector(".album-jump-btn").addEventListener("click", (e) => {
+                e.stopPropagation();
                 state.filterSpecies = sp.species_key;
                 state.filterDate = "";
                 switchView("events");
             });
 
+            card.addEventListener("click", () => openSpeciesPassport(sp, true));
             els.albumGrid.appendChild(card);
         }
     }
@@ -1051,6 +1197,7 @@ function renderAlbum() {
                 <div class="album-detail"><strong>${t("fact_label")}:</strong> ${fact}</div>
             </div>
         `;
+        card.addEventListener("click", () => openSpeciesPassport(sp, false));
         els.undiscoveredGrid.appendChild(card);
     }
 }
@@ -1090,6 +1237,7 @@ function renderGallery() {
         const card = document.createElement("div");
         card.className = "media-card";
         const displayTitle = friendlyGalleryTitle(item);
+        const linkedEv = item.recognized_event || null;
 
         const thumb = document.createElement("div");
         thumb.className = "media-thumb";
@@ -1114,6 +1262,13 @@ function renderGallery() {
             icon.className = "video-thumb-icon";
             icon.textContent = "▶";
             thumb.appendChild(icon);
+        }
+
+        if (linkedEv) {
+            const spBadge = document.createElement("span");
+            spBadge.className = "media-species-badge";
+            spBadge.textContent = `✓ ${speciesName(linkedEv)}`;
+            thumb.appendChild(spBadge);
         }
 
         const meta = document.createElement("div");
@@ -1147,8 +1302,17 @@ async function refreshMedia(force = false) {
     try {
         const data = await apiFetch("/api/media");
         const signature = JSON.stringify({
-            s: (data.snapshots || []).map((i) => i.filename),
-            r: (data.recordings || []).map((i) => [i.filename, i.thumb_url]),
+            s: (data.snapshots || []).map((i) => [
+                i.filename,
+                i.recognized_event?.id || null,
+                i.recognized_event?.species_key || null,
+            ]),
+            r: (data.recordings || []).map((i) => [
+                i.filename,
+                i.thumb_url,
+                i.recognized_event?.id || null,
+                i.recognized_event?.species_key || null,
+            ]),
         });
         if (!force && signature === state.mediaSignature) return;
         state.mediaSignature = signature;
@@ -1163,7 +1327,7 @@ async function refreshMedia(force = false) {
 async function ensureCatalogLoaded() {
     if (state.catalog.length > 0) return;
     try {
-        const data = await apiFetch("/api/events");
+        const data = await apiFetch("/api/events?limit=1");
         if (data.catalog) state.catalog = data.catalog;
     } catch {
         // ignore
@@ -1189,13 +1353,17 @@ function renderModalContent(item) {
 
     const isEventMedia =
         item.media_type === "event_snapshots" || item.media_type === "event_recordings";
-    const isGalleryMedia =
-        item.media_type === "snapshots" || item.media_type === "recordings";
+    const isRecognizableGalleryMedia =
+        (item.media_type === "snapshots" || item.media_type === "recordings") &&
+        !item.filename.startsWith("fav_");
+
     els.modalPromote.classList.toggle("hidden", !isEventMedia);
     if (els.modalRecognize) {
-        els.modalRecognize.classList.toggle("hidden", !isGalleryMedia);
+        els.modalRecognize.classList.toggle("hidden", !isRecognizableGalleryMedia);
         els.modalRecognize.disabled = false;
-        els.modalRecognize.textContent = t("recognize_bird_btn");
+        els.modalRecognize.textContent = item.recognized_event
+            ? t("open_event_btn")
+            : t("recognize_bird_btn");
     }
 
     if (item.media_type.endsWith("snapshots")) {
@@ -1324,7 +1492,7 @@ els.btnApplySpecies.addEventListener("click", async () => {
         });
         showToast(t("toast_species_updated", { species: speciesName(updatedEv) }));
         openEventModal(updatedEv);
-        await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+        await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
     } catch (err) {
         showToast(err.message, true);
     } finally {
@@ -1354,6 +1522,11 @@ if (els.modalRecognize) {
         const item = state.selectedItem;
         if (!item || (item.media_type !== "snapshots" && item.media_type !== "recordings")) return;
 
+        if (item.recognized_event) {
+            openEventModal(item.recognized_event);
+            return;
+        }
+
         els.modalRecognize.disabled = true;
         els.modalRecognize.textContent = t("recognizing_bird_btn");
         try {
@@ -1369,20 +1542,52 @@ if (els.modalRecognize) {
                 showToast(t("toast_no_bird_found"), true);
                 return;
             }
-            showToast(t("toast_bird_recognized", { species: speciesName(res.event) }));
+
+            item.recognized_event = res.event;
+            if (res.camera_already_captured) {
+                showToast(t("toast_camera_already_captured", { species: speciesName(res.event) }));
+            } else if (res.already_recognized) {
+                showToast(t("toast_already_recognized", { species: speciesName(res.event) }));
+            } else {
+                showToast(t("toast_bird_recognized", { species: speciesName(res.event) }));
+            }
+
             openEventModal(res.event);
-            const aiTab = els.modalVariants.querySelector(".variant-tab:last-of-type");
-            if (aiTab) aiTab.click();
-            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+            if (!res.camera_already_captured && !res.already_recognized) {
+                const aiTab = els.modalVariants.querySelector(".variant-tab:last-of-type");
+                if (aiTab) aiTab.click();
+            }
+            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
         } catch (err) {
             showToast(err.message, true);
         } finally {
             els.modalRecognize.disabled = false;
-            els.modalRecognize.textContent = t("recognize_bird_btn");
+            els.modalRecognize.textContent = item.recognized_event
+                ? t("open_event_btn")
+                : t("recognize_bird_btn");
         }
     });
 }
 
+if (els.speciesModalClose) {
+    els.speciesModalClose.addEventListener("click", closeSpeciesModal);
+}
+if (els.speciesModal) {
+    els.speciesModal.addEventListener("click", (e) => {
+        if (e.target === els.speciesModal) closeSpeciesModal();
+    });
+}
+if (els.speciesModalEventsBtn) {
+    els.speciesModalEventsBtn.addEventListener("click", () => {
+        const key = state.selectedPassportSpecies;
+        closeSpeciesModal();
+        if (key) {
+            state.filterSpecies = key;
+            state.filterDate = "";
+            switchView("events");
+        }
+    });
+}
 
 /* BATCH ACTIONS */
 function toggleSelectionModeBtn() {
@@ -1684,7 +1889,7 @@ els.modalDelete.addEventListener("click", async () => {
             await apiFetch(`/api/events/${state.selectedEvent.id}`, { method: "DELETE" });
             showToast(t("toast_deleted"));
             closeModal();
-            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum()]);
+            await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
         } catch (err) {
             showToast(err.message, true);
         }

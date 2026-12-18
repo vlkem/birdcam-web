@@ -8,7 +8,7 @@ import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -100,6 +100,17 @@ def require_auth(request: Request) -> None:
         )
 
 
+def _backfill_manual_gallery_links() -> None:
+    media_by_ts: dict[int, str] = {}
+    for mtype in ("snapshots", "recordings"):
+        for item in list_media(mtype):  # type: ignore[arg-type]
+            with contextlib.suppress(ValueError, OSError):
+                p = resolve_media_path(mtype, item.filename)
+                media_by_ts[int(p.stat().st_mtime)] = f"{mtype}/{item.filename}"
+    if media_by_ts:
+        event_db.backfill_manual_links_by_mtime(media_by_ts)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     ensure_storage_dirs()
@@ -110,6 +121,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         settings.events_recordings_dir,
         settings.album_dir,
     )
+    _backfill_manual_gallery_links()
     push_service.ensure_keys()
     detector_worker.start()
     yield
@@ -210,9 +222,11 @@ async def api_status() -> dict[str, Any]:
 async def api_events(
     date: str | None = None,
     species: str | None = None,
+    limit: int = 100,
 ) -> dict[str, Any]:
+    safe_limit = min(max(limit, 1), 300)
     return {
-        "events": event_db.list_events(event_date=date, species_key=species),
+        "events": event_db.list_events(event_date=date, species_key=species, limit=safe_limit),
         "dates": event_db.list_event_dates(),
         "today_summary": event_db.get_today_summary(),
         "catalog": [
@@ -427,10 +441,14 @@ async def api_simulate_event(
 
 @app.get("/api/media", dependencies=[Depends(require_auth)])
 async def api_media() -> dict[str, list[dict[str, Any]]]:
-    return {
-        "snapshots": [asdict(item) for item in list_media("snapshots")],
-        "recordings": [asdict(item) for item in list_media("recordings")],
-    }
+    links_map = event_db.get_gallery_links_map()
+    result: dict[str, list[dict[str, Any]]] = {"snapshots": [], "recordings": []}
+    for mtype in ("snapshots", "recordings"):
+        for item in list_media(mtype):  # type: ignore[arg-type]
+            d = asdict(item)
+            d["recognized_event"] = links_map.get(f"{mtype}/{item.filename}")
+            result[mtype].append(d)
+    return result
 
 
 @app.post("/api/snapshot", dependencies=[Depends(require_auth)])
@@ -473,6 +491,35 @@ async def api_promote_to_gallery(payload: MediaRef) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return asdict(item)
+
+
+def _get_video_duration_sec(video_path: Path, fallback_sec: float = 10.0) -> float:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return fallback_sec
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        val = float((res.stdout or "").strip())
+        if val > 0:
+            return min(val, 600.0)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return fallback_sec
 
 
 def _extract_video_frames(video_path: Path, max_frames: int = 12) -> list[bytes]:
@@ -561,6 +608,11 @@ async def api_recognize_gallery_media(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only gallery snapshots and recordings can be recognized",
         )
+    if payload.filename.startswith("fav_"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Saved event media is already part of your events collection",
+        )
     if not detector_worker.yolo.is_ready:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -575,6 +627,16 @@ async def api_recognize_gallery_media(
     if not media_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file not found")
 
+    source_key = f"{payload.media_type}/{payload.filename}"
+    existing_linked = event_db.get_event_for_gallery_media(source_key)
+    if existing_linked is not None:
+        return {
+            "detected": True,
+            "already_recognized": True,
+            "camera_already_captured": False,
+            "event": existing_linked,
+        }
+
     if payload.media_type == "snapshots":
         frames = [await asyncio.to_thread(media_path.read_bytes)]
     else:
@@ -587,12 +649,43 @@ async def api_recognize_gallery_media(
             ) from exc
 
     if not frames:
-        return {"detected": False, "event": None}
+        return {
+            "detected": False,
+            "already_recognized": False,
+            "camera_already_captured": False,
+            "event": None,
+        }
 
     threshold = min(settings.ai_confidence_threshold, 0.20)
     found = await asyncio.to_thread(_detect_best_bird_frame, frames, threshold)
     if found is None:
-        return {"detected": False, "event": None}
+        return {
+            "detected": False,
+            "already_recognized": False,
+            "camera_already_captured": False,
+            "event": None,
+        }
+
+    end_dt = datetime.fromtimestamp(media_path.stat().st_mtime).astimezone()
+    if payload.media_type == "recordings":
+        dur_sec = await asyncio.to_thread(
+            _get_video_duration_sec,
+            media_path,
+            float(max(len(frames), 1)),
+        )
+        start_dt = end_dt - timedelta(seconds=dur_sec)
+    else:
+        start_dt = end_dt
+
+    overlapping_auto = event_db.find_overlapping_auto_event(start_dt, end_dt, window_sec=75)
+    if overlapping_auto is not None:
+        event_db.link_gallery_media(source_key, int(overlapping_auto["id"]))
+        return {
+            "detected": True,
+            "already_recognized": False,
+            "camera_already_captured": True,
+            "event": overlapping_auto,
+        }
 
     best_jpeg, boxes, primary_box = found
     lang = get_lang(request)
@@ -625,7 +718,6 @@ async def api_recognize_gallery_media(
         await asyncio.to_thread(shutil.copy2, media_path, clip_dst)
         clip_size = clip_dst.stat().st_size
 
-    captured_at = datetime.fromtimestamp(media_path.stat().st_mtime).astimezone()
     event = event_db.add_event(
         source="manual",
         species_key=species_key,
@@ -636,15 +728,9 @@ async def api_recognize_gallery_media(
         size_bytes=snap_size + clean_size + clip_size,
         album_dir=settings.album_dir,
         clean_frame_bytes=best_jpeg,
-        created_at=captured_at,
+        created_at=end_dt,
     )
-
-    if event.get("snapshot_file") and not event.get("snapshot_url"):
-        event["snapshot_url"] = f"/api/media/event_snapshots/{event['snapshot_file']}"
-    if event.get("clean_snapshot_file") and not event.get("clean_snapshot_url"):
-        event["clean_snapshot_url"] = f"/api/media/event_snapshots/{event['clean_snapshot_file']}"
-    if event.get("video_file") and not event.get("video_url"):
-        event["video_url"] = f"/api/media/event_recordings/{event['video_file']}"
+    event_db.link_gallery_media(source_key, int(event["id"]))
 
     protected = event_db.get_protected_media_filenames()
     for pruned_file in enforce_events_quota(protected):
@@ -655,7 +741,12 @@ async def api_recognize_gallery_media(
             album_dir=settings.album_dir,
         )
 
-    return {"detected": True, "event": event}
+    return {
+        "detected": True,
+        "already_recognized": False,
+        "camera_already_captured": False,
+        "event": event,
+    }
 
 
 @app.post("/api/media/batch-delete", dependencies=[Depends(require_auth)])
@@ -678,12 +769,15 @@ async def api_batch_delete(payload: BatchMediaRequest) -> dict[str, int]:
         try:
             if delete_media(item.media_type, item.filename):
                 deleted_count += 1
-            event_db.unlink_media_file(
-                item.filename,
-                manual_delete=True,
-                events_snapshots_dir=settings.events_snapshots_dir,
-                album_dir=settings.album_dir,
-            )
+            if item.media_type in ("snapshots", "recordings"):
+                event_db.remove_gallery_link(f"{item.media_type}/{item.filename}")
+            else:
+                event_db.unlink_media_file(
+                    item.filename,
+                    manual_delete=True,
+                    events_snapshots_dir=settings.events_snapshots_dir,
+                    album_dir=settings.album_dir,
+                )
         except ValueError:
             continue
     return {"deleted": deleted_count, "skipped_protected": skipped_protected}
@@ -766,12 +860,15 @@ async def api_delete_media_file(
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
 
-    event_db.unlink_media_file(
-        filename,
-        manual_delete=True,
-        events_snapshots_dir=settings.events_snapshots_dir,
-        album_dir=settings.album_dir,
-    )
+    if media_type in ("snapshots", "recordings"):
+        event_db.remove_gallery_link(f"{media_type}/{filename}")
+    else:
+        event_db.unlink_media_file(
+            filename,
+            manual_delete=True,
+            events_snapshots_dir=settings.events_snapshots_dir,
+            album_dir=settings.album_dir,
+        )
     return {"status": "deleted", "filename": filename}
 
 

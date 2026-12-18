@@ -1436,3 +1436,259 @@ body.app-shell {
         right: 14px;
     }
 }
+
+/* Manual recognition & Gallery linked species badges */
+.manual-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.media-thumb {
+    position: relative;
+}
+
+.media-species-badge {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    max-width: calc(100% - 16px);
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background: rgba(15, 23, 42, 0.88);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    backdrop-filter: blur(4px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+}
+
+/* Clickable Album Cards & Species Passport Modal */
+.album-card {
+    cursor: pointer;
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.album-card:hover {
+    transform: translateY(-2px);
+    border-color: #475569;
+    box-shadow: 0 10px 24px rgba(2, 6, 23, 0.35);
+}
+
+.passport-modal-content {
+    max-width: 580px;
+}
+
+.passport-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.passport-subtitle {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
+.passport-modal-body {
+    padding: 16px 18px 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.passport-hero {
+    position: relative;
+    width: 100%;
+    height: 230px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0b1220;
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.passport-hero img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.passport-hero.is-undiscovered .bird-silhouette {
+    width: 76px;
+    height: 76px;
+    color: #475569;
+}
+
+.passport-status-badge {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    background: rgba(15, 23, 42, 0.85);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+    backdrop-filter: blur(4px);
+}
+
+.passport-status-badge.discovered {
+    color: #4ade80;
+    border-color: rgba(34, 197, 94, 0.45);
+}
+
+.passport-stats-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.passport-stat-card {
+    background: rgba(15, 23, 42, 0.6);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.passport-stat-val {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: var(--text);
+}
+
+.passport-stat-lbl {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    margin-top: 3px;
+}
+
+.passport-hint-box {
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #fde68a;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 0.87rem;
+    line-height: 1.45;
+}
+
+.passport-facts {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: rgba(15, 23, 42, 0.45);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+
+.passport-recent-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.passport-recent-heading {
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.passport-shots-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+@media (max-width: 460px) {
+    .passport-shots-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.passport-shot {
+    position: relative;
+    padding: 0;
+    aspect-ratio: 16 / 10;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #0b1220;
+    cursor: pointer;
+    transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.passport-shot:hover {
+    border-color: var(--accent);
+    transform: translateY(-1px);
+}
+
+.passport-shot img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.passport-shot-fallback {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    font-size: 1.3rem;
+}
+
+.passport-shot-play {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.82);
+    color: #fff;
+    font-size: 0.65rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.passport-shot-caption {
+    position: absolute;
+    inset: auto 0 0 0;
+    padding: 12px 6px 4px;
+    background: linear-gradient(transparent, rgba(2, 6, 23, 0.88));
+    color: #e2e8f0;
+    font-size: 0.7rem;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.passport-recent-empty {
+    grid-column: 1 / -1;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}

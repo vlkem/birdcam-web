@@ -60,6 +60,13 @@ class EventDB:
                     lang TEXT NOT NULL DEFAULT 'ru',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS gallery_event_links (
+                    source_media TEXT PRIMARY KEY,
+                    event_id INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_gallery_links_event
+                    ON gallery_event_links(event_id);
                 """
             )
             album_count = conn.execute("SELECT COUNT(*) FROM bird_album").fetchone()[0]
@@ -84,6 +91,137 @@ class EventDB:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
             if "clean_snapshot_file" not in cols:
                 conn.execute("ALTER TABLE events ADD COLUMN clean_snapshot_file TEXT")
+
+    def link_gallery_media(self, source_media: str, event_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gallery_event_links (source_media, event_id)
+                VALUES (?, ?)
+                ON CONFLICT(source_media) DO UPDATE SET event_id = excluded.event_id
+                """,
+                (source_media, event_id),
+            )
+
+    def remove_gallery_link(self, source_media: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM gallery_event_links WHERE source_media = ?",
+                (source_media,),
+            )
+
+    def get_event_for_gallery_media(self, source_media: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            link = conn.execute(
+                "SELECT event_id FROM gallery_event_links WHERE source_media = ?",
+                (source_media,),
+            ).fetchone()
+            if link is None:
+                return None
+            row = conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (link["event_id"],),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "DELETE FROM gallery_event_links WHERE source_media = ?",
+                    (source_media,),
+                )
+                return None
+            counts = self._species_event_counts(conn)
+        return self._format_event_row(row, counts)
+
+    def get_gallery_links_map(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            counts = self._species_event_counts(conn)
+            rows = conn.execute(
+                """
+                SELECT l.source_media, e.*
+                FROM gallery_event_links l
+                JOIN events e ON e.id = l.event_id
+                """
+            ).fetchall()
+        return {str(r["source_media"]): self._format_event_row(r, counts) for r in rows}
+
+    def backfill_manual_links_by_mtime(self, media_by_ts: dict[int, str]) -> None:
+        if not media_by_ts:
+            return
+        with self._connect() as conn:
+            unlinked = conn.execute(
+                """
+                SELECT id, created_at
+                FROM events
+                WHERE source = 'manual'
+                  AND id NOT IN (SELECT event_id FROM gallery_event_links)
+                """
+            ).fetchall()
+            for row in unlinked:
+                try:
+                    dt = datetime.fromisoformat(str(row["created_at"]))
+                    if dt.tzinfo is None:
+                        dt = dt.astimezone()
+                    ts = int(dt.timestamp())
+                except ValueError:
+                    continue
+                for candidate_ts in (ts, ts - 1, ts + 1):
+                    source_key = media_by_ts.get(candidate_ts)
+                    if source_key:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO gallery_event_links (source_media, event_id)
+                            VALUES (?, ?)
+                            """,
+                            (source_key, int(row["id"])),
+                        )
+                        break
+
+    def find_overlapping_auto_event(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        *,
+        window_sec: int = 75,
+    ) -> dict[str, Any] | None:
+        start_ts = start_dt.timestamp()
+        end_ts = max(end_dt.timestamp(), start_ts)
+        win_start = start_ts - window_sec
+        win_end = end_ts + window_sec
+
+        best_row: sqlite3.Row | None = None
+        best_distance = float("inf")
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE source = 'auto'
+                ORDER BY created_at DESC, id DESC
+                LIMIT 300
+                """
+            ).fetchall()
+            for row in rows:
+                try:
+                    ev_dt = datetime.fromisoformat(str(row["created_at"]))
+                    if ev_dt.tzinfo is None:
+                        ev_dt = ev_dt.astimezone()
+                    ev_ts = ev_dt.timestamp()
+                except ValueError:
+                    continue
+
+                if win_start <= ev_ts <= win_end:
+                    if start_ts <= ev_ts <= end_ts:
+                        dist = 0.0
+                    else:
+                        dist = min(abs(ev_ts - start_ts), abs(ev_ts - end_ts))
+                    if dist < best_distance:
+                        best_distance = dist
+                        best_row = row
+
+            if best_row is None:
+                return None
+            counts = self._species_event_counts(conn)
+
+        return self._format_event_row(best_row, counts)
 
     def known_media_filenames(self) -> set[str]:
         with self._connect() as conn:
@@ -548,6 +686,7 @@ class EventDB:
                 files_to_remove.append((mtype, vid))
 
             conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+            conn.execute("DELETE FROM gallery_event_links WHERE event_id = ?", (event_id,))
 
             if sp_key:
                 self._reconcile_album_after_removal(
@@ -564,7 +703,7 @@ class EventDB:
         *,
         event_date: str | None = None,
         species_key: str | None = None,
-        source: str | None = "auto",
+        source: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
@@ -601,7 +740,6 @@ class EventDB:
                 """
                 SELECT DISTINCT event_date
                 FROM events
-                WHERE source = 'auto'
                 ORDER BY event_date DESC
                 LIMIT 60
                 """
@@ -615,7 +753,7 @@ class EventDB:
                 """
                 SELECT created_at, species_key, species_ru, species_en
                 FROM events
-                WHERE source = 'auto' AND event_date = ?
+                WHERE event_date = ?
                 """,
                 (today_str,),
             ).fetchall()
@@ -761,6 +899,7 @@ class EventDB:
                     and rem["video_file"] is None
                 ):
                     conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+                    conn.execute("DELETE FROM gallery_event_links WHERE event_id = ?", (row["id"],))
                     if manual_delete and row["species_key"]:
                         self._reconcile_album_after_removal(
                             conn,
@@ -810,6 +949,7 @@ class EventDB:
             conn.execute(
                 "DELETE FROM events WHERE snapshot_file IS NULL AND clean_snapshot_file IS NULL AND video_file IS NULL"
             )
+            conn.execute("DELETE FROM gallery_event_links WHERE event_id NOT IN (SELECT id FROM events)")
 
     def upsert_push_subscription(
         self,
