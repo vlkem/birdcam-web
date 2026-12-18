@@ -8,7 +8,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="manifest" href="/static/manifest.json">
-    <link rel="stylesheet" href="/static/style.css?v=11">
+    <link rel="stylesheet" href="/static/style.css?v=12">
     <link rel="icon" type="image/png" href="/static/icon.png">
     <link rel="apple-touch-icon" href="/static/icon.png">
     <title>Birdcam Live</title>
@@ -313,6 +313,17 @@
                 <button id="modalClose" type="button" class="btn btn-ghost">{{ t.close_btn }}</button>
             </div>
             <div id="modalProtectedBanner" class="modal-protected-banner hidden">{{ t.protected_modal_hint }}</div>
+            <div id="modalRecognizedBar" class="modal-recognized-bar hidden">
+                <div id="modalRecognizedText" class="modal-recognized-info"></div>
+                <div class="modal-recognized-actions">
+                    <button id="btnGalleryFixSpecies" type="button" class="btn btn-ghost btn-sm">
+                        {{ t.fix_species_btn }}
+                    </button>
+                    <button id="btnGalleryOpenEvent" type="button" class="btn btn-sm">
+                        {{ t.open_event_btn }}
+                    </button>
+                </div>
+            </div>
             <div id="modalFixPanel" class="modal-fix-panel hidden">
                 <label for="modalSpeciesSelect" class="fix-label">{{ t.fix_species_label }}</label>
                 <div class="fix-controls">
@@ -323,6 +334,13 @@
                     <button id="btnForceDeleteEvent" type="button" class="btn btn-danger btn-sm">
                         {{ t.false_alarm_btn }}
                     </button>
+                </div>
+            </div>
+            <div id="modalVerifyBanner" class="modal-verify-banner hidden">
+                <span id="modalVerifyText" class="modal-verify-text"></span>
+                <div class="modal-verify-actions">
+                    <button id="btnVerifyToggleFrame" type="button" class="btn btn-ghost btn-sm"></button>
+                    <button id="btnVerifyApplySpecies" type="button" class="btn btn-primary btn-sm hidden"></button>
                 </div>
             </div>
             <div id="modalVariants" class="modal-variants hidden"></div>
@@ -361,7 +379,7 @@
     </div>
 
     <script id="i18nData" type="application/json">{{ t | tojson }}</script>
-    <script src="/static/app.js?v=11"></script>
+    <script src="/static/app.js?v=12"></script>
 </body>
 
 </html>

@@ -42,6 +42,8 @@ const state = {
     wasMutedBeforeTalk: true,
     selectedItem: null,
     selectedEvent: null,
+    lastVerification: null,
+    verifyPreviewActive: false,
     selectedPassportSpecies: null,
     ws: null,
     mediaSource: null,
@@ -108,10 +110,18 @@ const els = {
     modal: document.getElementById("mediaModal"),
     modalTitle: document.getElementById("modalTitle"),
     modalProtectedBanner: document.getElementById("modalProtectedBanner"),
+    modalRecognizedBar: document.getElementById("modalRecognizedBar"),
+    modalRecognizedText: document.getElementById("modalRecognizedText"),
+    btnGalleryFixSpecies: document.getElementById("btnGalleryFixSpecies"),
+    btnGalleryOpenEvent: document.getElementById("btnGalleryOpenEvent"),
     modalFixPanel: document.getElementById("modalFixPanel"),
     modalSpeciesSelect: document.getElementById("modalSpeciesSelect"),
     btnApplySpecies: document.getElementById("btnApplySpecies"),
     btnForceDeleteEvent: document.getElementById("btnForceDeleteEvent"),
+    modalVerifyBanner: document.getElementById("modalVerifyBanner"),
+    modalVerifyText: document.getElementById("modalVerifyText"),
+    btnVerifyToggleFrame: document.getElementById("btnVerifyToggleFrame"),
+    btnVerifyApplySpecies: document.getElementById("btnVerifyApplySpecies"),
     modalBody: document.getElementById("modalBody"),
     modalFixBtn: document.getElementById("modalFixBtn"),
     modalPromote: document.getElementById("modalPromote"),
@@ -1323,7 +1333,11 @@ async function refreshMedia(force = false) {
     }
 }
 
-/* MODAL + SPECIES CORRECTION + PROTECTION */
+/* MODAL + SPECIES CORRECTION + PROTECTION + VERIFY-ONLY RECOGNITION */
+function getEditableModalEvent() {
+    return state.selectedEvent || state.selectedItem?.recognized_event || null;
+}
+
 async function ensureCatalogLoaded() {
     if (state.catalog.length > 0) return;
     try {
@@ -1346,26 +1360,9 @@ async function populateFixSpeciesSelect(currentKey) {
     }
 }
 
-function renderModalContent(item) {
-    state.selectedItem = item;
-    els.modalDownload.href = `${item.url}?download=true`;
+function renderOriginalMediaInModal(item) {
     els.modalBody.innerHTML = "";
-
-    const isEventMedia =
-        item.media_type === "event_snapshots" || item.media_type === "event_recordings";
-    const isRecognizableGalleryMedia =
-        (item.media_type === "snapshots" || item.media_type === "recordings") &&
-        !item.filename.startsWith("fav_");
-
-    els.modalPromote.classList.toggle("hidden", !isEventMedia);
-    if (els.modalRecognize) {
-        els.modalRecognize.classList.toggle("hidden", !isRecognizableGalleryMedia);
-        els.modalRecognize.disabled = false;
-        els.modalRecognize.textContent = item.recognized_event
-            ? t("open_event_btn")
-            : t("recognize_bird_btn");
-    }
-
+    if (!item) return;
     if (item.media_type.endsWith("snapshots")) {
         const img = document.createElement("img");
         img.src = item.url;
@@ -1379,6 +1376,86 @@ function renderModalContent(item) {
         video.playsInline = true;
         els.modalBody.appendChild(video);
     }
+}
+
+function updateGalleryRecognizedBar(item) {
+    if (!els.modalRecognizedBar) return;
+    const linkedEv = !state.selectedEvent && item ? item.recognized_event : null;
+    if (!linkedEv) {
+        els.modalRecognizedBar.classList.add("hidden");
+        els.modalRecognizedText.innerHTML = "";
+        return;
+    }
+
+    const pct = linkedEv.confidence ? Math.round(linkedEv.confidence * 100) : null;
+    els.modalRecognizedText.innerHTML = `
+        <span>🐦 ${t("recognized_bar_label")}: <strong>${speciesName(linkedEv)}</strong></span>
+        ${pct ? `<span class="ai-pill">${t("ai_badge", { pct })}</span>` : ""}
+    `;
+    els.modalRecognizedBar.classList.remove("hidden");
+}
+
+function updateVerifyBannerUI() {
+    if (!els.modalVerifyBanner) return;
+    const v = state.lastVerification;
+    if (!v || state.selectedEvent || !state.selectedItem) {
+        els.modalVerifyBanner.classList.add("hidden");
+        return;
+    }
+
+    const pct = Math.round((v.confidence || 0) * 100);
+    els.modalVerifyText.textContent = t("verify_result_banner", {
+        species: speciesName(v),
+        pct,
+    });
+    els.btnVerifyToggleFrame.textContent = state.verifyPreviewActive
+        ? t("verify_back_media_btn")
+        : t("verify_show_frame_btn");
+
+    const linkedEv = state.selectedItem.recognized_event;
+    if (linkedEv && v.species_key && v.species_key !== linkedEv.species_key) {
+        els.btnVerifyApplySpecies.textContent = t("verify_apply_species_btn", {
+            species: speciesName(v),
+        });
+        els.btnVerifyApplySpecies.classList.remove("hidden");
+    } else {
+        els.btnVerifyApplySpecies.classList.add("hidden");
+    }
+
+    els.modalVerifyBanner.classList.remove("hidden");
+}
+
+function renderModalContent(item) {
+    state.selectedItem = item;
+    state.lastVerification = null;
+    state.verifyPreviewActive = false;
+
+    els.modalDownload.href = `${item.url}?download=true`;
+    if (els.modalVerifyBanner) els.modalVerifyBanner.classList.add("hidden");
+
+    const isEventMedia =
+        item.media_type === "event_snapshots" || item.media_type === "event_recordings";
+    const isManualEvent = Boolean(state.selectedEvent && state.selectedEvent.source === "manual");
+    const canPromoteToGallery = isEventMedia && !isManualEvent;
+    els.modalPromote.classList.toggle("hidden", !canPromoteToGallery);
+
+    const isRecognizableGalleryMedia =
+        (item.media_type === "snapshots" || item.media_type === "recordings") &&
+        !item.filename.startsWith("fav_");
+
+    updateGalleryRecognizedBar(item);
+
+    if (els.modalRecognize) {
+        els.modalRecognize.classList.toggle("hidden", !isRecognizableGalleryMedia);
+        els.modalRecognize.disabled = false;
+        const hasLinked = Boolean(item.recognized_event);
+        els.modalRecognize.classList.toggle("btn-primary", !hasLinked);
+        els.modalRecognize.textContent = hasLinked
+            ? t("re_recognize_bird_btn")
+            : t("recognize_bird_btn");
+    }
+
+    renderOriginalMediaInModal(item);
 }
 
 function openModal(item, variants = null, recordingLive = false) {
@@ -1463,36 +1540,68 @@ function closeModal() {
     els.modalVariants.classList.add("hidden");
     els.modalFixPanel.classList.add("hidden");
     els.modalProtectedBanner.classList.add("hidden");
+    if (els.modalRecognizedBar) els.modalRecognizedBar.classList.add("hidden");
+    if (els.modalVerifyBanner) els.modalVerifyBanner.classList.add("hidden");
     state.selectedItem = null;
     state.selectedEvent = null;
+    state.lastVerification = null;
+    state.verifyPreviewActive = false;
 }
 
-els.modalFixBtn.addEventListener("click", async () => {
-    if (!state.selectedEvent) return;
+async function toggleFixSpeciesPanel() {
+    const targetEv = getEditableModalEvent();
+    if (!targetEv) return;
     const willOpen = els.modalFixPanel.classList.contains("hidden");
     if (willOpen) {
-        await populateFixSpeciesSelect(state.selectedEvent.species_key);
+        await populateFixSpeciesSelect(targetEv.species_key);
         els.modalFixPanel.classList.remove("hidden");
     } else {
         els.modalFixPanel.classList.add("hidden");
     }
-});
+}
+
+async function applySpeciesChange(eventId, newSpeciesKey) {
+    const updatedEv = await apiFetch(`/api/events/${eventId}/species`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ species_key: newSpeciesKey }),
+    });
+    showToast(t("toast_species_updated", { species: speciesName(updatedEv) }));
+
+    if (state.selectedEvent) {
+        openEventModal(updatedEv);
+    } else if (state.selectedItem) {
+        state.selectedItem.recognized_event = updatedEv;
+        els.modalFixPanel.classList.add("hidden");
+        updateGalleryRecognizedBar(state.selectedItem);
+        updateVerifyBannerUI();
+    }
+
+    await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
+}
+
+els.modalFixBtn.addEventListener("click", toggleFixSpeciesPanel);
+
+if (els.btnGalleryFixSpecies) {
+    els.btnGalleryFixSpecies.addEventListener("click", toggleFixSpeciesPanel);
+}
+
+if (els.btnGalleryOpenEvent) {
+    els.btnGalleryOpenEvent.addEventListener("click", () => {
+        const linkedEv = state.selectedItem?.recognized_event;
+        if (linkedEv) openEventModal(linkedEv);
+    });
+}
 
 els.btnApplySpecies.addEventListener("click", async () => {
-    if (!state.selectedEvent) return;
+    const targetEv = getEditableModalEvent();
+    if (!targetEv) return;
     const newSpecies = els.modalSpeciesSelect.value;
     if (!newSpecies) return;
 
     els.btnApplySpecies.disabled = true;
     try {
-        const updatedEv = await apiFetch(`/api/events/${state.selectedEvent.id}/species`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ species_key: newSpecies }),
-        });
-        showToast(t("toast_species_updated", { species: speciesName(updatedEv) }));
-        openEventModal(updatedEv);
-        await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
+        await applySpeciesChange(targetEv.id, newSpecies);
     } catch (err) {
         showToast(err.message, true);
     } finally {
@@ -1501,14 +1610,21 @@ els.btnApplySpecies.addEventListener("click", async () => {
 });
 
 els.btnForceDeleteEvent.addEventListener("click", async () => {
-    if (!state.selectedEvent) return;
+    const targetEv = getEditableModalEvent();
+    if (!targetEv) return;
     if (!confirm(t("confirm_false_alarm"))) return;
 
     els.btnForceDeleteEvent.disabled = true;
     try {
-        await apiFetch(`/api/events/${state.selectedEvent.id}?force=true`, { method: "DELETE" });
-        closeModal();
+        await apiFetch(`/api/events/${targetEv.id}?force=true`, { method: "DELETE" });
         showToast(t("toast_deleted"));
+        if (state.selectedEvent) {
+            closeModal();
+        } else if (state.selectedItem) {
+            state.selectedItem.recognized_event = null;
+            els.modalFixPanel.classList.add("hidden");
+            renderModalContent(state.selectedItem);
+        }
         await Promise.all([refreshStatus(), refreshEvents(), refreshAlbum(), refreshMedia(true)]);
     } catch (err) {
         showToast(err.message, true);
@@ -1517,18 +1633,53 @@ els.btnForceDeleteEvent.addEventListener("click", async () => {
     }
 });
 
+if (els.btnVerifyToggleFrame) {
+    els.btnVerifyToggleFrame.addEventListener("click", () => {
+        const v = state.lastVerification;
+        if (!v || !state.selectedItem) return;
+        state.verifyPreviewActive = !state.verifyPreviewActive;
+        if (state.verifyPreviewActive) {
+            els.modalBody.innerHTML = "";
+            const img = document.createElement("img");
+            img.src = v.preview_data_url;
+            img.alt = speciesName(v);
+            els.modalBody.appendChild(img);
+        } else {
+            renderOriginalMediaInModal(state.selectedItem);
+        }
+        updateVerifyBannerUI();
+    });
+}
+
+if (els.btnVerifyApplySpecies) {
+    els.btnVerifyApplySpecies.addEventListener("click", async () => {
+        const v = state.lastVerification;
+        const linkedEv = state.selectedItem?.recognized_event;
+        if (!v || !linkedEv) return;
+
+        els.btnVerifyApplySpecies.disabled = true;
+        try {
+            await applySpeciesChange(linkedEv.id, v.species_key);
+        } catch (err) {
+            showToast(err.message, true);
+        } finally {
+            els.btnVerifyApplySpecies.disabled = false;
+        }
+    });
+}
+
 if (els.modalRecognize) {
     els.modalRecognize.addEventListener("click", async () => {
         const item = state.selectedItem;
         if (!item || (item.media_type !== "snapshots" && item.media_type !== "recordings")) return;
 
-        if (item.recognized_event) {
-            openEventModal(item.recognized_event);
-            return;
-        }
+        const isVerifyOnly = Boolean(item.recognized_event);
 
         els.modalRecognize.disabled = true;
-        els.modalRecognize.textContent = t("recognizing_bird_btn");
+        els.modalRecognize.textContent = isVerifyOnly
+            ? t("verifying_bird_btn")
+            : t("recognizing_bird_btn");
+
         try {
             const res = await apiFetch("/api/media/recognize", {
                 method: "POST",
@@ -1536,8 +1687,31 @@ if (els.modalRecognize) {
                 body: JSON.stringify({
                     media_type: item.media_type,
                     filename: item.filename,
+                    verify_only: isVerifyOnly,
                 }),
             });
+
+            if (isVerifyOnly) {
+                if (!res.detected || !res.verification) {
+                    showToast(t("toast_verify_no_bird"), true);
+                    return;
+                }
+                const v = res.verification;
+                const pct = Math.round((v.confidence || 0) * 100);
+                state.lastVerification = v;
+                state.verifyPreviewActive = true;
+
+                els.modalBody.innerHTML = "";
+                const img = document.createElement("img");
+                img.src = v.preview_data_url;
+                img.alt = speciesName(v);
+                els.modalBody.appendChild(img);
+
+                updateVerifyBannerUI();
+                showToast(t("toast_verify_result", { species: speciesName(v), pct }));
+                return;
+            }
+
             if (!res.detected || !res.event) {
                 showToast(t("toast_no_bird_found"), true);
                 return;
@@ -1562,8 +1736,10 @@ if (els.modalRecognize) {
             showToast(err.message, true);
         } finally {
             els.modalRecognize.disabled = false;
-            els.modalRecognize.textContent = item.recognized_event
-                ? t("open_event_btn")
+            const hasLinkedNow = Boolean(item.recognized_event);
+            els.modalRecognize.classList.toggle("btn-primary", !hasLinkedNow);
+            els.modalRecognize.textContent = hasLinkedNow
+                ? t("re_recognize_bird_btn")
                 : t("recognize_bird_btn");
         }
     });
@@ -1856,7 +2032,7 @@ els.modalPromote.addEventListener("click", async () => {
     if (!state.selectedItem) return;
     els.modalPromote.disabled = true;
     try {
-        await apiFetch("/api/media/promote", {
+        const res = await apiFetch("/api/media/promote", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -1864,7 +2040,7 @@ els.modalPromote.addEventListener("click", async () => {
                 filename: state.selectedItem.filename,
             }),
         });
-        showToast(t("toast_saved_to_gallery"));
+        showToast(res.already_exists ? t("toast_already_in_gallery") : t("toast_saved_to_gallery"));
         els.modalPromote.classList.add("hidden");
         await Promise.all([refreshMedia(true), refreshStatus()]);
     } catch (err) {

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import random
 import shutil
@@ -10,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 import websockets
@@ -44,7 +45,7 @@ from birdcam_web.db import EventDB
 from birdcam_web.detector import BirdDetectorWorker
 from birdcam_web.i18n import get_lang, get_translations
 from birdcam_web.push import PushService
-from birdcam_web.species import SPECIES_CATALOG
+from birdcam_web.species import SPECIES_CATALOG, get_species_info
 from birdcam_web.storage import (
     MediaType,
     delete_media,
@@ -68,6 +69,10 @@ detector_worker = BirdDetectorWorker(db=event_db, push=push_service)
 class MediaRef(BaseModel):
     media_type: MediaType
     filename: str
+
+
+class RecognizeMediaRequest(MediaRef):
+    verify_only: bool = False
 
 
 class BatchMediaRequest(BaseModel):
@@ -109,6 +114,35 @@ def _backfill_manual_gallery_links() -> None:
                 media_by_ts[int(p.stat().st_mtime)] = f"{mtype}/{item.filename}"
     if media_by_ts:
         event_db.backfill_manual_links_by_mtime(media_by_ts)
+
+
+def _files_have_same_content(path_a: Path, path_b: Path, chunk_size: int = 65536) -> bool:
+    try:
+        st_a = path_a.stat()
+        st_b = path_b.stat()
+        if st_a.st_size != st_b.st_size:
+            return False
+        size = st_a.st_size
+        if size == 0:
+            return True
+        with path_a.open("rb") as fa, path_b.open("rb") as fb:
+            if fa.read(chunk_size) != fb.read(chunk_size):
+                return False
+            if size > chunk_size * 2:
+                mid = size // 2
+                fa.seek(mid)
+                fb.seek(mid)
+                if fa.read(chunk_size) != fb.read(chunk_size):
+                    return False
+            if size > chunk_size:
+                end_pos = max(0, size - chunk_size)
+                fa.seek(end_pos)
+                fb.seek(end_pos)
+                if fa.read(chunk_size) != fb.read(chunk_size):
+                    return False
+        return True
+    except OSError:
+        return False
 
 
 @asynccontextmanager
@@ -485,12 +519,34 @@ async def api_promote_to_gallery(payload: MediaRef) -> dict[str, Any]:
             detail="Only event media can be saved to gallery",
         )
     try:
+        src_path = resolve_media_path(payload.media_type, payload.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not src_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+
+    target_type: Literal["snapshots", "recordings"] = (
+        "snapshots" if payload.media_type == "event_snapshots" else "recordings"
+    )
+    for existing_item in list_media(target_type):
+        with contextlib.suppress(ValueError, OSError):
+            cand_path = resolve_media_path(target_type, existing_item.filename)
+            if _files_have_same_content(src_path, cand_path):
+                res = asdict(existing_item)
+                res["already_exists"] = True
+                return res
+
+    try:
         item = promote_event_to_gallery(payload.media_type, payload.filename)  # type: ignore[arg-type]
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    return asdict(item)
+
+    res = asdict(item)
+    res["already_exists"] = False
+    return res
 
 
 def _get_video_duration_sec(video_path: Path, fallback_sec: float = 10.0) -> float:
@@ -526,6 +582,13 @@ def _extract_video_frames(video_path: Path, max_frames: int = 12) -> list[bytes]
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("ffmpeg is not installed")
+    dur = _get_video_duration_sec(video_path, fallback_sec=float(max_frames))
+    if dur > max_frames:
+        fps_val = max(max_frames / dur, 0.2)
+        vf_expr = f"fps={fps_val:.4f}"
+    else:
+        vf_expr = "fps=1"
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
         subprocess.run(
@@ -535,7 +598,7 @@ def _extract_video_frames(video_path: Path, max_frames: int = 12) -> list[bytes]
                 "-i",
                 str(video_path),
                 "-vf",
-                "fps=1",
+                vf_expr,
                 "-frames:v",
                 str(max_frames),
                 "-q:v",
@@ -601,7 +664,7 @@ def _detect_best_bird_frame(
 @app.post("/api/media/recognize", dependencies=[Depends(require_auth)])
 async def api_recognize_gallery_media(
     request: Request,
-    payload: MediaRef,
+    payload: RecognizeMediaRequest,
 ) -> dict[str, Any]:
     if payload.media_type not in ("snapshots", "recordings"):
         raise HTTPException(
@@ -629,9 +692,10 @@ async def api_recognize_gallery_media(
 
     source_key = f"{payload.media_type}/{payload.filename}"
     existing_linked = event_db.get_event_for_gallery_media(source_key)
-    if existing_linked is not None:
+    if existing_linked is not None and not payload.verify_only:
         return {
             "detected": True,
+            "verify_only": False,
             "already_recognized": True,
             "camera_already_captured": False,
             "event": existing_linked,
@@ -651,9 +715,10 @@ async def api_recognize_gallery_media(
     if not frames:
         return {
             "detected": False,
+            "verify_only": payload.verify_only,
             "already_recognized": False,
             "camera_already_captured": False,
-            "event": None,
+            "event": existing_linked if payload.verify_only else None,
         }
 
     threshold = min(settings.ai_confidence_threshold, 0.20)
@@ -661,9 +726,45 @@ async def api_recognize_gallery_media(
     if found is None:
         return {
             "detected": False,
+            "verify_only": payload.verify_only,
             "already_recognized": False,
             "camera_already_captured": False,
-            "event": None,
+            "event": existing_linked if payload.verify_only else None,
+        }
+
+    best_jpeg, boxes, primary_box = found
+    lang = get_lang(request)
+
+    if payload.verify_only:
+        species_key, confidence = await asyncio.to_thread(
+            classify_bird_crop,
+            best_jpeg,
+            primary_box,
+            settings.gemini_api_key,
+        )
+        annotated_jpeg = await asyncio.to_thread(
+            draw_detection_overlay,
+            best_jpeg,
+            boxes,
+            species_key,
+            confidence,
+            lang,
+        )
+        sp_info = get_species_info(species_key)
+        b64_img = base64.b64encode(annotated_jpeg).decode("ascii")
+        return {
+            "detected": True,
+            "verify_only": True,
+            "already_recognized": False,
+            "camera_already_captured": False,
+            "event": existing_linked,
+            "verification": {
+                "species_key": species_key,
+                "species_ru": sp_info["name_ru"],
+                "species_en": sp_info["name_en"],
+                "confidence": round(confidence, 2),
+                "preview_data_url": f"data:image/jpeg;base64,{b64_img}",
+            },
         }
 
     end_dt = datetime.fromtimestamp(media_path.stat().st_mtime).astimezone()
@@ -682,13 +783,11 @@ async def api_recognize_gallery_media(
         event_db.link_gallery_media(source_key, int(overlapping_auto["id"]))
         return {
             "detected": True,
+            "verify_only": False,
             "already_recognized": False,
             "camera_already_captured": True,
             "event": overlapping_auto,
         }
-
-    best_jpeg, boxes, primary_box = found
-    lang = get_lang(request)
 
     species_key, confidence = await asyncio.to_thread(
         classify_bird_crop,
@@ -743,6 +842,7 @@ async def api_recognize_gallery_media(
 
     return {
         "detected": True,
+        "verify_only": False,
         "already_recognized": False,
         "camera_already_captured": False,
         "event": event,
