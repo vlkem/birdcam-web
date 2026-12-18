@@ -751,13 +751,14 @@ async function refreshStatus() {
         const data = await apiFetch("/api/status");
         const { camera, storage, ai = {}, recent_events: recent = [], today_summary: summary } = data;
 
-        state.go2rtcOnline = Boolean(camera.go2rtc_online);
+        const isOnline = camera.mode === "demo" ? Boolean(camera.go2rtc_online) : Boolean(camera.camera_online);
+        state.go2rtcOnline = isOnline;
         state.aiActiveVisit = ai.active_visit || null;
         state.aiClipRecording = Boolean(ai.clip_recording || camera.is_event_recording);
         if (summary) state.todaySummary = summary;
 
         els.statusPill.classList.remove("online", "sleeping");
-        if (camera.go2rtc_online) {
+        if (isOnline) {
             els.statusPill.classList.add("online");
             els.statusText.textContent = camera.mode === "demo" ? t("status_demo_live") : t("status_online");
             if (!state.streamConnected && !state.ws) {
@@ -770,6 +771,9 @@ async function refreshStatus() {
             els.overlayTitle.textContent = t("overlay_demo_title");
             els.overlayText.textContent = t("overlay_demo_text");
         } else {
+            if (state.streamConnected || state.ws) {
+                disconnectStream();
+            }
             els.statusPill.classList.add("sleeping");
             els.statusText.textContent = t("status_sleeping");
             els.overlay.classList.remove("hidden");
