@@ -1744,3 +1744,14 @@ body.app-shell {
     flex-wrap: wrap;
     gap: 8px;
 }
+
+/* Отступ под статус-бар и Dynamic Island / чёлку на iPhone (PWA) */
+body.app-shell {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+}
+
+.modal {
+    padding: calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px));
+}
