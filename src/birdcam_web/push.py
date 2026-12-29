@@ -2,9 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import hashlib
+import hmac
 import json
 import logging
+import math
 import os
+import struct
+import time
+import zlib
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +21,93 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from pywebpush import WebPushException, webpush
 
+from birdcam_web.config import settings
 from birdcam_web.db import EventDB
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_VAPID_SUB = "mailto:birdcam.feeder@gmail.com"
+PUSH_PREVIEW_TTL_SEC = 86400
+
+
+def build_push_preview_sig(event_id: int, exp: int, secret: str) -> str:
+    msg = f"push-preview:{event_id}:{exp}".encode("ascii")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
+
+
+def build_push_preview_url(
+    event_id: int,
+    secret: str,
+    ttl_sec: int = PUSH_PREVIEW_TTL_SEC,
+) -> str:
+    exp = int(time.time()) + ttl_sec
+    sig = build_push_preview_sig(event_id, exp, secret)
+    return f"/api/push/preview/{event_id}?exp={exp}&sig={sig}"
+
+
+def verify_push_preview_sig(event_id: int, exp: int, sig: str, secret: str) -> bool:
+    if exp < int(time.time()):
+        return False
+    expected = build_push_preview_sig(event_id, exp, secret)
+    return hmac.compare_digest(expected, sig)
+
+
+@lru_cache(maxsize=1)
+def get_monochrome_badge_png() -> bytes:
+    """Генерирует 72x72 прозрачный PNG с белым силуэтом птицы для статус-бара Android."""
+    size = 72
+    rows: list[bytes] = []
+
+    def seg_dist(
+        px: float,
+        py: float,
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+    ) -> float:
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        denom = vx * vx + vy * vy
+        t_val = max(0.0, min(1.0, (wx * vx + wy * vy) / denom)) if denom > 0 else 0.0
+        return math.hypot(px - (ax + t_val * vx), py - (ay + t_val * vy))
+
+    for y_px in range(size):
+        row = bytearray()
+        ny = (y_px + 0.5) / size * 2.0 - 1.0
+        for x_px in range(size):
+            nx = (x_px + 0.5) / size * 2.0 - 1.0
+
+            d_head = math.hypot(nx - 0.28, ny + 0.30) - 0.23
+
+            bx, by = nx + 0.06, ny - 0.08
+            along = bx * 0.743 - by * 0.669
+            perp = bx * 0.669 + by * 0.743
+            d_body = (math.hypot(along / 0.43, perp / 0.29) - 1.0) * 0.34
+
+            t_beak = max(0.0, min(1.0, (nx - 0.40) / 0.28))
+            beak_r = 0.075 * (1.0 - 0.82 * t_beak)
+            d_beak = math.hypot(nx - (0.40 + t_beak * 0.28), ny + 0.29) - beak_r
+
+            d_tail = seg_dist(nx, ny, -0.30, 0.26, -0.72, 0.52) - 0.085
+
+            sdf_px = min(d_head, d_body, d_beak, d_tail) * (size / 2.0)
+            alpha = int(max(0.0, min(1.0, 0.5 - sdf_px)) * 255.0)
+            row.extend((255, 255, 255, alpha))
+        rows.append(bytes(row))
+
+    def png_chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + r for r in rows)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", zlib.compress(raw, 9))
+        + png_chunk(b"IEND", b"")
+    )
 
 
 class PushService:
@@ -59,8 +150,24 @@ class PushService:
         if not subs:
             return
 
-        pct = f" ({round(event['confidence'] * 100)}%)" if event.get("confidence") else ""
-        snapshot_url = event.get("snapshot_url")
+        conf_raw = event.get("confidence")
+        pct = f" ({round(float(conf_raw) * 100)}%)" if conf_raw else ""
+
+        raw_id = event.get("id")
+        event_id = int(raw_id) if raw_id is not None else None
+        has_photo = bool(event.get("snapshot_file") or event.get("clean_snapshot_file") or event.get("snapshot_url"))
+        image_url = (
+            build_push_preview_url(event_id, settings.app_password) if (event_id is not None and has_photo) else None
+        )
+
+        ts_ms = int(time.time() * 1000)
+        created_raw = event.get("created_at")
+        if isinstance(created_raw, str):
+            with contextlib.suppress(ValueError):
+                ts_ms = int(datetime.fromisoformat(created_raw).timestamp() * 1000)
+
+        target_url = f"/?view=events&event_id={event_id}" if event_id else "/?view=events"
+        tag = f"birdcam-event-{event_id}" if event_id else f"birdcam-visit-{ts_ms}"
 
         for sub in subs:
             is_ru = sub.get("lang") == "ru"
@@ -71,16 +178,21 @@ class PushService:
                 if is_ru
                 else "New visitor at the feeder! Tap to view."
             )
+            action_title = "👀 Открыть визит" if is_ru else "👀 View visit"
 
             payload_data: dict[str, Any] = {
                 "title": title,
                 "body": body,
                 "icon": "/static/icon.png",
-                "badge": "/static/icon.png",
-                "url": "/?view=events",
+                "badge": "/api/push/badge.png",
+                "url": target_url,
+                "event_id": event_id,
+                "tag": tag,
+                "timestamp": ts_ms,
+                "action_title": action_title,
             }
-            if snapshot_url:
-                payload_data["image"] = snapshot_url
+            if image_url:
+                payload_data["image"] = image_url
 
             subscription_info = {
                 "endpoint": sub["endpoint"],
@@ -92,7 +204,6 @@ class PushService:
                     subscription_info=subscription_info,
                     data=json.dumps(payload_data),
                     vapid_private_key=str(self.private_key_path),
-                    # Новый словарь на каждой итерации, т.к. pywebpush мутирует поле "aud"
                     vapid_claims={"sub": self.vapid_sub},
                     ttl=3600,
                     headers={"Urgency": "high"},

@@ -2102,13 +2102,33 @@ function urlBase64ToUint8Array(base64String) {
     return Uint8Array.from([...rawData].map((ch) => ch.charCodeAt(0)));
 }
 
+async function openFromNotification(viewName, rawEventId) {
+    const eventId = rawEventId ? Number(rawEventId) : null;
+    if (viewName === "events" && eventId) {
+        state.filterDate = "";
+        state.filterSpecies = "";
+    }
+    switchView(viewName);
+    if (!eventId) return;
+
+    try {
+        const data = await apiFetch("/api/events?limit=50");
+        const found = (data.events || []).find((ev) => ev.id === eventId);
+        if (found) openEventModal(found);
+    } catch {
+        // ignore
+    }
+}
+
 async function initPushUI() {
     if (!btnPush) return;
 
     const params = new URLSearchParams(window.location.search);
-    if (params.get("view") === "events") {
-        switchView("events");
+    if (params.get("view")) {
+        const targetView = params.get("view");
+        const targetEventId = params.get("event_id");
         window.history.replaceState({}, "", "/");
+        openFromNotification(targetView, targetEventId);
     }
 
     if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
@@ -2118,7 +2138,7 @@ async function initPushUI() {
 
     navigator.serviceWorker.addEventListener("message", (event) => {
         if (event.data?.type === "OPEN_VIEW" && event.data.view) {
-            switchView(event.data.view);
+            openFromNotification(event.data.view, event.data.eventId);
         }
     });
 

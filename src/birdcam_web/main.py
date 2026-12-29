@@ -44,7 +44,11 @@ from birdcam_web.config import settings
 from birdcam_web.db import EventDB
 from birdcam_web.detector import BirdDetectorWorker
 from birdcam_web.i18n import get_lang, get_translations
-from birdcam_web.push import PushService
+from birdcam_web.push import (
+    PushService,
+    get_monochrome_badge_png,
+    verify_push_preview_sig,
+)
 from birdcam_web.species import SPECIES_CATALOG, get_species_info
 from birdcam_web.storage import (
     MediaType,
@@ -376,6 +380,43 @@ async def api_delete_event(event_id: int, force: bool = False) -> dict[str, Any]
             delete_media(media_type, filename)  # type: ignore[arg-type]
 
     return {"status": "deleted", "event_id": event_id}
+
+
+@app.get("/api/push/badge.png", include_in_schema=False)
+async def api_push_badge() -> Response:
+    return Response(
+        content=get_monochrome_badge_png(),
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/push/preview/{event_id}", include_in_schema=False)
+async def api_push_preview(event_id: int, exp: int, sig: str) -> FileResponse:
+    if not verify_push_preview_sig(event_id, exp, sig, settings.app_password):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired signature",
+        )
+
+    ev = event_db.get_event_by_id(event_id)
+    if ev is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    for key in ("snapshot_file", "clean_snapshot_file"):
+        fname = ev.get(key)
+        if not fname:
+            continue
+        with contextlib.suppress(ValueError):
+            path = resolve_media_path("event_snapshots", str(fname))
+            if path.is_file():
+                return FileResponse(
+                    path,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=60"},
+                )
+
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found")
 
 
 @app.get("/api/push/vapid-public-key", dependencies=[Depends(require_auth)])
