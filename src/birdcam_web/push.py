@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from birdcam_web.db import EventDB
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_VAPID_SUB = "mailto:birdcam.feeder@gmail.com"
+
 
 class PushService:
     def __init__(self, data_dir: Path) -> None:
@@ -22,6 +25,7 @@ class PushService:
         self.private_key_path = data_dir / "vapid_private.pem"
         self.public_key_path = data_dir / "vapid_public.txt"
         self._public_key: str | None = None
+        self.vapid_sub = os.getenv("BIRDCAM_VAPID_SUB", DEFAULT_VAPID_SUB).strip()
 
     def ensure_keys(self) -> str:
         if self._public_key:
@@ -56,6 +60,7 @@ class PushService:
             return
 
         pct = f" ({round(event['confidence'] * 100)}%)" if event.get("confidence") else ""
+        snapshot_url = event.get("snapshot_url")
 
         for sub in subs:
             is_ru = sub.get("lang") == "ru"
@@ -67,16 +72,15 @@ class PushService:
                 else "New visitor at the feeder! Tap to view."
             )
 
-            payload = json.dumps(
-                {
-                    "title": title,
-                    "body": body,
-                    "icon": "/static/icon.png",
-                    "badge": "/static/icon.png",
-                    "image": event.get("snapshot_url"),
-                    "url": "/?view=events",
-                }
-            )
+            payload_data: dict[str, Any] = {
+                "title": title,
+                "body": body,
+                "icon": "/static/icon.png",
+                "badge": "/static/icon.png",
+                "url": "/?view=events",
+            }
+            if snapshot_url:
+                payload_data["image"] = snapshot_url
 
             subscription_info = {
                 "endpoint": sub["endpoint"],
@@ -86,17 +90,27 @@ class PushService:
             try:
                 webpush(
                     subscription_info=subscription_info,
-                    data=payload,
+                    data=json.dumps(payload_data),
                     vapid_private_key=str(self.private_key_path),
-                    vapid_claims={"sub": "mailto:birdcam@localhost.local"},
+                    # Новый словарь на каждой итерации, т.к. pywebpush мутирует поле "aud"
+                    vapid_claims={"sub": self.vapid_sub},
+                    ttl=3600,
+                    headers={"Urgency": "high"},
                     timeout=10,
                 )
             except WebPushException as exc:
                 status_code = exc.response.status_code if exc.response is not None else None
-                if status_code in (404, 410):
+                resp_body = exc.response.text if exc.response is not None else ""
+                if status_code in (404, 410) or (status_code == 403 and "VapidPkHashMismatch" in resp_body):
                     db.remove_push_subscription(sub["endpoint"])
+                    logger.info("Removed stale push subscription (%s)", status_code)
                 else:
-                    logger.warning("Web push failed: %s", exc)
+                    logger.warning(
+                        "Web push failed (%s): %s | body=%s",
+                        status_code,
+                        exc,
+                        resp_body,
+                    )
             except Exception as exc:
                 logger.warning("Unexpected push error: %s", exc)
 
