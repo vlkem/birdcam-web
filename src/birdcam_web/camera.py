@@ -62,6 +62,8 @@ class CameraService:
         self._event_clip_path: Path | None = None
         self._auto_clip_lock = asyncio.Lock()
         self._cam_probe_cache: tuple[float, bool] | None = None
+        self._last_go2rtc_bytes: int = 0
+        self._last_go2rtc_progress_at: float = -999.0
 
     @property
     def is_recording(self) -> bool:
@@ -71,8 +73,22 @@ class CameraService:
     def is_event_clip_recording(self) -> bool:
         return self._event_clip_process is not None and self._event_clip_process.returncode is None
 
+    @staticmethod
+    def _extract_producer_bytes(producers: list[Any]) -> int:
+        total = 0
+        for p in producers:
+            if not isinstance(p, dict):
+                continue
+            p_bytes = int(p.get("recv") or p.get("bytes_recv") or 0)
+            r_bytes = 0
+            for r in p.get("receivers") or []:
+                if isinstance(r, dict):
+                    r_bytes += int(r.get("bytes") or r.get("packets") or 0)
+            total += max(p_bytes, r_bytes)
+        return total
+
     async def _get_go2rtc_state(self) -> tuple[bool, bool]:
-        """Return (go2rtc_online, has_active_stream_producer)."""
+        """Return (go2rtc_online, has_flowing_stream_producer)."""
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 response = await client.get(f"{settings.go2rtc_url}/api/streams")
@@ -81,11 +97,16 @@ class CameraService:
                 data = response.json()
                 stream = data.get("birdcam") or {}
                 producers = stream.get("producers") or []
-                active = any(
-                    isinstance(p, dict)
-                    and (bool(p.get("medias")) or bool(p.get("receivers")) or (p.get("bytes_recv") or 0) > 0)
-                    for p in producers
-                )
+
+                now = time.monotonic()
+                total_bytes = self._extract_producer_bytes(producers)
+                if total_bytes == 0:
+                    self._last_go2rtc_bytes = 0
+                elif total_bytes != self._last_go2rtc_bytes:
+                    self._last_go2rtc_bytes = total_bytes
+                    self._last_go2rtc_progress_at = now
+
+                active = total_bytes > 0 and (now - self._last_go2rtc_progress_at) < 4.0
                 return True, active
         except (httpx.HTTPError, ValueError):
             return False, False
@@ -109,7 +130,7 @@ class CameraService:
         if settings.camera_mode == "demo":
             return True
         now = time.monotonic()
-        if not force and self._cam_probe_cache is not None and (now - self._cam_probe_cache[0]) < 2.0:
+        if not force and self._cam_probe_cache is not None and (now - self._cam_probe_cache[0]) < 2.5:
             return self._cam_probe_cache[1]
         endpoint = self._get_camera_endpoint()
         if endpoint is None:
@@ -117,7 +138,7 @@ class CameraService:
         host, port = endpoint
         reachable = False
         try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=2.0)
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -133,7 +154,6 @@ class CameraService:
             camera_online = True
         elif stream_active:
             camera_online = True
-            self._cam_probe_cache = (time.monotonic(), True)
         else:
             camera_online = go2rtc_online and await self.is_camera_reachable()
 
@@ -150,9 +170,14 @@ class CameraService:
         }
 
     async def capture_frame_bytes(self) -> bytes:
+        if settings.camera_mode != "demo":
+            _, stream_active = await self._get_go2rtc_state()
+            if not stream_active and not await self.is_camera_reachable():
+                raise RuntimeError("Camera stream is unavailable or sleeping")
+
         image_bytes: bytes | None = None
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=6.0) as client:
                 response = await client.get(
                     f"{settings.go2rtc_url}/api/frame.jpeg",
                     params={"src": "birdcam"},
@@ -165,6 +190,8 @@ class CameraService:
         if image_bytes is None:
             if settings.camera_mode == "demo":
                 return _get_demo_fallback_jpeg()
+            self._cam_probe_cache = (time.monotonic(), False)
+            self._last_go2rtc_progress_at = -999.0
             raise RuntimeError("Camera stream is unavailable or sleeping")
         return image_bytes
 
@@ -377,12 +404,17 @@ class CameraService:
         if not ffmpeg_bin:
             raise RuntimeError("ffmpeg is not installed on this system")
 
+        go2rtc_online, stream_active = await self._get_go2rtc_state()
+        camera_ready = settings.camera_mode == "demo" or (
+            go2rtc_online and (stream_active or await self.is_camera_reachable())
+        )
+        if not camera_ready:
+            raise RuntimeError("Camera stream is unavailable or sleeping")
+
         settings.gallery_recordings_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(tz=UTC).strftime("%Y%m%d_%H%M%S")
         filename = f"rec_{timestamp}.mp4"
         output_path = settings.gallery_recordings_dir / filename
-
-        go2rtc_online = await self._is_go2rtc_online()
 
         if go2rtc_online:
             cmd = [
@@ -398,7 +430,7 @@ class CameraService:
                 "+faststart",
                 str(output_path),
             ]
-        elif settings.camera_mode == "demo":
+        else:
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -422,8 +454,6 @@ class CameraService:
                 "+faststart",
                 str(output_path),
             ]
-        else:
-            raise RuntimeError("Camera stream is unavailable or sleeping")
 
         self._rec_process = await asyncio.create_subprocess_exec(
             *cmd,
